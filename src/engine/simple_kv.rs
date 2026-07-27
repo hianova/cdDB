@@ -45,9 +45,9 @@ impl SimpleKvStore {
         attributes_blob.insert("data".to_string(), value);
         let cmd = WriteCommand::Insert {
             entity_id: key,
-            attributes: Attributes::new(),
+            attributes: alloc::boxed::Box::new(Attributes::new()),
             attributes_int: Attributes::new(),
-            attributes_blob,
+            attributes_blob: alloc::boxed::Box::new(attributes_blob),
         };
         self.writer.send(cmd)
     }

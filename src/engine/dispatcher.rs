@@ -9,7 +9,7 @@ use crate::core::qsbr::WorkerNode;
 use crate::core::query::{PartitionRoute, Query, QueryNode, QueryResult};
 use crate::core::rcu::new_atomic_ptr;
 #[cfg(feature = "std")]
-use crate::engine::partition::Partition;
+use crate::engine::partition::{Partition, PartitionConfig};
 use crate::io::platform::{Executor, FileSystem};
 use crate::io::storage::Storage;
 #[cfg(feature = "std")]
@@ -370,38 +370,37 @@ impl<const N: usize> CdDBDispatcher<N> {
         path: String,
         wal: Arc<dyn WalProvider>,
     ) -> UserWriter {
-        let queue: Arc<BoundedQueue<crate::core::commands::PartitionCommand, 262144>> = unsafe { Arc::new_zeroed().assume_init() };
+        let queue: Arc<BoundedQueue<crate::core::commands::PartitionCommand, 262144>> = BoundedQueue::new_arc();
         let writer_tx_out = queue.clone();
         let partition_id = self.next_partition_id;
         self.next_partition_id += 1;
-        let (storage_path, shared_pointers, bloom, columns, workers) =
-            self.init_partition_state(&path);
+        let pstate = self.init_partition_state(&path);
         let route = Arc::new(PartitionRoute {
             name: path.clone(),
             partition_id,
             writer_tx: queue.clone(),
-            columns: Arc::clone(&columns),
-            shared_pointers: Arc::clone(&shared_pointers),
+            columns: Arc::clone(&pstate.columns),
+            shared_pointers: Arc::clone(&pstate.shared_pointers),
             hot_index: Arc::clone(&self.global_cache) as Arc<dyn crate::core::hot_index::HotIndexProvider<Handle = crate::dualcache_ff::component::tls::TlsHandle>>,
-            bloom_filter: Arc::clone(&bloom),
-            storage: Arc::new(Storage::new(storage_path.clone(), self.fs.clone())),
-            workers: Arc::clone(&workers),
+            bloom_filter: Arc::clone(&pstate.bloom),
+            storage: Arc::new(Storage::new(pstate.storage_path.clone(), self.fs.clone())),
+            workers: Arc::clone(&pstate.workers),
             wal: Arc::clone(&wal),
         });
         self.route_table.insert(path.clone(), route);
-        let handle = self.spawn_partition_thread(
-            queue,
-            columns,
+        let handle = self.spawn_partition_thread(SpawnPartitionArgs {
+            rx: queue,
+            columns: pstate.columns,
             wal,
-            workers,
-            storage_path,
-            shared_pointers,
-            bloom,
+            workers: pstate.workers,
+            storage_path: pstate.storage_path,
+            shared_pointers: pstate.shared_pointers,
+            bloom_filter: pstate.bloom,
             partition_id,
-            self.global_cache.clone(),
-        );
+            hot_index: self.global_cache.clone(),
+        });
         self.partition_threads.push(handle);
-        UserWriter(writer_tx_out)
+        UserWriter::new(writer_tx_out)
     }
     #[doc = " Register a new partition in `no_std` environments where thread"]
     #[doc = " spawning is not available."]
@@ -432,33 +431,47 @@ impl<const N: usize> CdDBDispatcher<N> {
     ) {
         let partition_id = self.next_partition_id;
         self.next_partition_id += 1;
-        let (storage_path, shared_pointers, bloom, columns, workers) =
-            self.init_partition_state(&path);
+        let pstate = self.init_partition_state(&path);
         let route = Arc::new(PartitionRoute {
             name: path.clone(),
             partition_id,
             writer_tx,
-            columns: Arc::clone(&columns),
-            shared_pointers: Arc::clone(&shared_pointers),
+            columns: Arc::clone(&pstate.columns),
+            shared_pointers: Arc::clone(&pstate.shared_pointers),
             hot_index: Arc::clone(&self.global_cache) as Arc<dyn crate::core::hot_index::HotIndexProvider<Handle = crate::dualcache_ff::component::tls::TlsHandle>>,
-            bloom_filter: Arc::clone(&bloom),
-            storage: Arc::new(Storage::new(storage_path.clone(), self.fs.clone())),
-            workers: Arc::clone(&workers),
+            bloom_filter: Arc::clone(&pstate.bloom),
+            storage: Arc::new(Storage::new(pstate.storage_path, self.fs.clone())),
+            workers: Arc::clone(&pstate.workers),
             wal: Arc::new(NoopWal),
         });
         self.route_table.insert(path, route);
     }
-    #[allow(clippy::type_complexity)]
-    fn init_partition_state(
-        &self,
-        path: &str,
-    ) -> (
-        String,
-        Arc<AtomicPtr<AHashMap<usize, MultiVectorPointer>>>,
-        Arc<AtomicPtr<SimpleBloom<N>>>,
-        Arc<AtomicPtr<Columns<N>>>,
-        Arc<AtomicPtr<WorkerNode>>,
-    ) {
+}
+
+struct PartitionState<const N: usize> {
+    storage_path: String,
+    shared_pointers: Arc<crate::core::atomic::AtomicPtr<AHashMap<usize, MultiVectorPointer>>>,
+    bloom: Arc<crate::core::atomic::AtomicPtr<SimpleBloom<N>>>,
+    columns: Arc<crate::core::atomic::AtomicPtr<crate::core::column::Columns<N>>>,
+    workers: Arc<crate::core::atomic::AtomicPtr<WorkerNode>>,
+}
+
+#[cfg(feature = "std")]
+struct SpawnPartitionArgs<const N: usize> {
+    rx: Arc<BoundedQueue<crate::core::commands::PartitionCommand, 262144>>,
+    columns: Arc<crate::core::atomic::AtomicPtr<crate::core::column::Columns<N>>>,
+    wal: Arc<dyn WalProvider>,
+    workers: Arc<crate::core::atomic::AtomicPtr<WorkerNode>>,
+    storage_path: String,
+    shared_pointers: Arc<crate::core::atomic::AtomicPtr<AHashMap<usize, MultiVectorPointer>>>,
+    bloom_filter: Arc<crate::core::atomic::AtomicPtr<SimpleBloom<N>>>,
+    partition_id: u32,
+    hot_index: Arc<DualCacheFF<(u32, usize), (), dualcache_ff::core::config::DefaultExponentialPolicy, 64, 4096, 262144, 266304>>,
+}
+
+impl<const N: usize> CdDBDispatcher<N> {
+
+    fn init_partition_state(&self, path: &str) -> PartitionState<N> {
         let storage_path = self
             .base_path
             .as_ref()
@@ -469,37 +482,31 @@ impl<const N: usize> CdDBDispatcher<N> {
         let bloom = Arc::new(crate::core::rcu::new_atomic_ptr_from_box(SimpleBloom::<N>::new_boxed()));
         let columns = Arc::new(new_atomic_ptr(Columns::<N>::new()));
         let workers = Arc::new(crate::core::atomic::AtomicPtr::new(core::ptr::null_mut()));
-        (storage_path, shared_pointers, bloom, columns, workers)
+        PartitionState {
+            storage_path,
+            shared_pointers,
+            bloom,
+            columns,
+            workers,
+        }
     }
     #[cfg(feature = "std")]
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_partition_thread(
-        &self,
-        rx: Arc<BoundedQueue<PartitionCommand, 262144>>,
-        columns: Arc<AtomicPtr<Columns<N>>>,
-        wal: Arc<dyn WalProvider>,
-        workers: Arc<AtomicPtr<WorkerNode>>,
-        storage_path: String,
-        shared_pointers: Arc<AtomicPtr<AHashMap<usize, MultiVectorPointer>>>,
-        bloom_filter: Arc<AtomicPtr<SimpleBloom<N>>>,
-        partition_id: u32,
-        hot_index: Arc<DualCacheFF<(u32, usize), (), dualcache_ff::core::config::DefaultExponentialPolicy, 64, 4096, 262144, 266304>>,
-    ) -> crate::io::platform::TaskHandle {
+    fn spawn_partition_thread(&self, args: SpawnPartitionArgs<N>) -> crate::io::platform::TaskHandle {
         let fs_rt = self.fs.clone();
-        let wal_rt = wal.clone();
+        let wal_rt = args.wal.clone();
         self.executor.spawn_task(alloc::boxed::Box::new(move || {
-            let mut partition = Partition::new(
-                alloc::boxed::Box::new(crate::io::platform::StdMessageQueue { rx }),
-                columns,
-                wal_rt.clone(),
-                workers,
-                storage_path,
-                fs_rt,
-                shared_pointers,
-                bloom_filter,
-                hot_index,
-                partition_id,
-            );
+            let mut partition = Partition::new(PartitionConfig {
+                writer_rx: alloc::boxed::Box::new(crate::io::platform::StdMessageQueue { rx: args.rx }),
+                columns: args.columns,
+                wal: wal_rt,
+                workers: args.workers,
+                storage_path: args.storage_path,
+                fs: fs_rt,
+                shared_pointers: args.shared_pointers,
+                bloom_filter: args.bloom_filter,
+                hot_index: args.hot_index,
+                partition_id: args.partition_id,
+            });
             partition.replay_wal();
             partition.run();
         }))
@@ -511,7 +518,7 @@ impl<const N: usize> CdDBDispatcher<N> {
     #[cfg(feature = "std")]
     pub fn get_partition(&self, name: &str) -> Option<crate::engine::facade::CdDBPartition<'_, N>> {
         let route = self.get_route(name)?;
-        let writer = UserWriter(route.writer_tx.clone());
+        let writer = UserWriter::new(route.writer_tx.clone());
         Some(crate::engine::facade::CdDBPartition {
             name: name.into(),
             writer,
@@ -637,11 +644,10 @@ impl<const N: usize> CdDBDispatcher<N> {
     #[doc = " Pre-warm the cache for a specific partition with a batch of entity IDs."]
     #[doc = " This bypasses standard probation and injects keys directly into the Hot Tier (T1),"]
     #[doc = " which is highly efficient for application startup sequences."]
-    #[allow(unused_variables)]
     pub fn prewarm_partition(
         &self,
         partition_name: &str,
-        entity_ids: impl IntoIterator<Item = usize>,
+        _entity_ids: impl IntoIterator<Item = usize>,
         cache_promotions: Option<Vec<usize>>,
     ) -> Result<(), &'static str> {
         let route = self
@@ -749,11 +755,44 @@ impl<const N: usize> Default for CdDBDispatcher<N> {
 #[doc = " When a `UserWriter` is dropped, a `Shutdown` command is automatically"]
 #[doc = " enqueued, causing the partition's background thread to exit cleanly."]
 #[cfg(feature = "std")]
+struct UserWriterInner(Arc<BoundedQueue<PartitionCommand, 262144>>);
+
+#[cfg(feature = "std")]
+impl Drop for UserWriterInner {
+    fn drop(&mut self) {
+        let mut backoff = crate::io::platform::Backoff::new();
+        while self.0.push(PartitionCommand::Shutdown).is_err() {
+            if backoff.is_completed() {
+                std::thread::yield_now();
+            } else {
+                backoff.snooze();
+            }
+        }
+    }
+}
+
+#[doc = " A handle for sending write commands to a single registered partition."]
+#[doc = ""]
+#[doc = " `UserWriter` wraps the sending end of the partition's lock-free"]
+#[doc = " [`BoundedQueue`] and provides two delivery strategies: a blocking"]
+#[doc = " [`send`](UserWriter::send) with exponential backoff (suitable for"]
+#[doc = " production write paths) and a non-blocking"]
+#[doc = " [`try_send`](UserWriter::try_send) (suitable for rate-limited or"]
+#[doc = " drop-tolerant paths)."]
+#[doc = ""]
+#[doc = " When a `UserWriter` is dropped, a `Shutdown` command is automatically"]
+#[doc = " enqueued, causing the partition's background thread to exit cleanly."]
+#[cfg(feature = "std")]
 #[derive(Clone)]
 #[repr(C, align(64))]
-pub struct UserWriter(Arc<BoundedQueue<PartitionCommand, 262144>>);
+pub struct UserWriter(Arc<UserWriterInner>);
+
 #[cfg(feature = "std")]
 impl UserWriter {
+    pub fn new(queue: Arc<BoundedQueue<PartitionCommand, 262144>>) -> Self {
+        Self(Arc::new(UserWriterInner(queue)))
+    }
+
     #[doc = " Send a write command to the partition, blocking with exponential backoff"]
     #[doc = " until queue space becomes available."]
     #[doc = ""]
@@ -775,7 +814,7 @@ impl UserWriter {
         let mut cmd = PartitionCommand::Write(cmd);
         let mut backoff = crate::io::platform::Backoff::new();
         loop {
-            match self.0.push(cmd) {
+            match self.0.0.push(cmd) {
                 Ok(()) => return Ok(()),
                 Err(c) => {
                     cmd = c;
@@ -787,6 +826,16 @@ impl UserWriter {
                 }
             }
         }
+    }
+
+    #[doc = " Alias for `send` to deliver a write command to the partition."]
+    pub fn write(&self, cmd: WriteCommand) -> Result<(), &'static str> {
+        self.send(cmd)
+    }
+
+    #[doc = " Alias for `send` to append/deliver a write command to the partition."]
+    pub fn append(&self, cmd: WriteCommand) -> Result<(), &'static str> {
+        self.send(cmd)
     }
     #[doc = " Attempt to send a write command to the partition without blocking."]
     #[doc = ""]
@@ -804,21 +853,9 @@ impl UserWriter {
     #[doc = " Returns `Err(\"Full\")` if the bounded queue has no available slots."]
     pub fn try_send(&self, cmd: WriteCommand) -> Result<(), &'static str> {
         self.0
+            .0
             .push(PartitionCommand::Write(cmd))
             .map_err(|_| "Full")
-    }
-}
-#[cfg(feature = "std")]
-impl Drop for UserWriter {
-    fn drop(&mut self) {
-        let mut backoff = crate::io::platform::Backoff::new();
-        while self.0.push(PartitionCommand::Shutdown).is_err() {
-            if backoff.is_completed() {
-                std::thread::yield_now();
-            } else {
-                backoff.snooze();
-            }
-        }
     }
 }
 #[cfg(test)]
@@ -842,7 +879,7 @@ mod tests {
     #[test]
     fn test_user_writer_try_send_full_and_drop() {
         let q = BoundedQueue::new_arc();
-        let writer = UserWriter(q.clone());
+        let writer = UserWriter::new(q.clone());
         let mut i = 1;
         while writer
             .try_send(WriteCommand::Delete { entity_id: i })
@@ -850,13 +887,20 @@ mod tests {
         {
             i += 1;
         }
+        
+        let q_clone = q.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            while q_clone.pop().is_some() {}
+        });
+
         drop(writer);
     }
     #[cfg(feature = "std")]
     #[test]
     fn test_user_writer_send_backoff() {
         let q = BoundedQueue::new_arc();
-        let writer = UserWriter(q.clone());
+        let writer = UserWriter::new(q.clone());
         let cmd1 = WriteCommand::Delete { entity_id: 1 };
         writer.try_send(cmd1).unwrap();
         let q_clone = q.clone();

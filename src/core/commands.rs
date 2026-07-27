@@ -1,4 +1,3 @@
-#![allow(clippy::large_enum_variant)]
 use crate::AHashMap;
 use crate::core::column::MultiVectorPointer;
 use alloc::format;
@@ -132,31 +131,31 @@ impl<V> IntoIterator for Attributes<V> {
 #[doc = ""]
 #[doc = " Each variant maps to a distinct WAL type-ID byte (`0`–`3`) and is"]
 #[doc = " round-trippable through [`WriteCommand::encode`] / [`WriteCommand::decode`]."]
+#[doc = " A single batch insertion item tuple."]
+pub type BatchInsertRecord = (
+    usize,
+    Attributes<String>,
+    Attributes<u32>,
+    Attributes<Vec<u8>>,
+);
+
 #[derive(Clone, Debug)]
 pub enum WriteCommand {
     #[doc = " Insert a standard entity with dynamically typed attributes."]
     Insert {
-        #[doc = " The entity ID to insert."]
+        #[doc = " Unique entity identifier."]
         entity_id: usize,
-        #[doc = " String attributes."]
-        attributes: Attributes<String>,
-        #[doc = " Integer attributes."]
+        #[doc = " String-valued attributes (column name -> string)."]
+        attributes: alloc::boxed::Box<Attributes<String>>,
+        #[doc = " Integer-valued attributes (column name -> u32)."]
         attributes_int: Attributes<u32>,
-        #[doc = " Blob attributes."]
-        attributes_blob: Attributes<Vec<u8>>,
+        #[doc = " Binary-valued attributes (column name -> byte vector)."]
+        attributes_blob: alloc::boxed::Box<Attributes<Vec<u8>>>,
     },
     #[doc = " Batch insert multiple standard entities in a single WAL record."]
     #[doc = ""]
     #[doc = " Each tuple contains `(entity_id, string_attrs, int_attrs, blob_attrs)`."]
-    #[allow(clippy::type_complexity)]
-    BatchInsert(
-        Vec<(
-            usize,
-            Attributes<String>,
-            Attributes<u32>,
-            Attributes<Vec<u8>>,
-        )>,
-    ),
+    BatchInsert(Vec<BatchInsertRecord>),
     #[doc = " Delete an entity."]
     Delete {
         #[doc = " The entity ID to delete."]
@@ -168,19 +167,14 @@ pub enum WriteCommand {
         entity_id: usize,
         #[doc = " Fast insertion epoch tracking."]
         epoch: u32,
-        #[doc = " The specific type of the record."]
+        #[doc = " Fast insertion record type."]
         record_type: u32,
-        #[doc = " The raw payload bytes."]
+        #[doc = " Fast insertion payload."]
         payload: alloc::sync::Arc<Vec<u8>>,
     },
 }
 impl WriteCommand {
     #[doc = " Constructs a [`WriteCommand::Insert`] from a heterogeneous attribute map."]
-    #[doc = ""]
-    #[doc = " Iterates over `typed_attrs` and routes each entry to the appropriate"]
-    #[doc = " typed bucket (`attributes`, `attributes_int`, or `attributes_blob`)"]
-    #[doc = " based on its [`ColumnValue`] variant."]
-    #[doc = ""]
     #[doc = " # Examples"]
     #[doc = ""]
     #[doc = " ```rust,ignore"]
@@ -206,9 +200,9 @@ impl WriteCommand {
         }
         WriteCommand::Insert {
             entity_id,
-            attributes,
+            attributes: alloc::boxed::Box::new(attributes),
             attributes_int,
-            attributes_blob,
+            attributes_blob: alloc::boxed::Box::new(attributes_blob),
         }
     }
     #[doc = " Encodes the command into a byte buffer suitable for WAL persistence."]
@@ -335,9 +329,9 @@ impl WriteCommand {
                 )?;
                 Some(WriteCommand::Insert {
                     entity_id,
-                    attributes,
+                    attributes: alloc::boxed::Box::new(attributes),
                     attributes_int,
-                    attributes_blob,
+                    attributes_blob: alloc::boxed::Box::new(attributes_blob),
                 })
             }
             1 => {
@@ -535,12 +529,13 @@ impl ITOpsIngest for ITOpsRecord {
         record: ITOpsRecord,
     ) -> crate::core::commands::WriteCommand {
         let (attributes, attributes_int) = record.to_cd_db_params();
-        #[allow(clippy::large_enum_variant)]
         crate::core::commands::WriteCommand::Insert {
             entity_id,
-            attributes,
+            attributes: alloc::boxed::Box::new(attributes),
             attributes_int,
-            attributes_blob: crate::core::commands::Attributes::<Vec<u8>>::new(),
+            attributes_blob: alloc::boxed::Box::new(
+                crate::core::commands::Attributes::<Vec<u8>>::new(),
+            ),
         }
     }
 }
@@ -554,18 +549,13 @@ mod tests {
         attrs_int.insert("val".to_string(), 42);
         let cmd = WriteCommand::Insert {
             entity_id: 1,
-            attributes: Attributes::new(),
+            attributes: alloc::boxed::Box::new(Attributes::new()),
             attributes_int: attrs_int,
-            attributes_blob: Attributes::new(),
+            attributes_blob: alloc::boxed::Box::new(Attributes::new()),
         };
         let bytes = cmd.encode();
         let decoded = WriteCommand::decode(&bytes).unwrap();
-        if let WriteCommand::Insert {
-            entity_id,
-            attributes_int,
-            ..
-        } = decoded
-        {
+        if let WriteCommand::Insert { entity_id, attributes_int, .. } = decoded {
             assert_eq!(entity_id, 1);
             assert_eq!(attributes_int.get("val"), Some(&42));
         } else {
@@ -610,13 +600,7 @@ mod tests {
             response_time_ms: 200,
         };
         let cmd = record.insert_ops_record(10, record.clone());
-        if let WriteCommand::Insert {
-            entity_id,
-            attributes,
-            attributes_int,
-            ..
-        } = cmd
-        {
+        if let WriteCommand::Insert { entity_id, attributes, attributes_int, .. } = cmd {
             assert_eq!(entity_id, 10);
             assert_eq!(attributes.get("service").unwrap(), "web");
             assert_eq!(attributes_int.get("cpu_milli").unwrap(), &500);
@@ -632,13 +616,7 @@ mod tests {
         attrs.insert("i".to_string(), ColumnValue::Int(42));
         attrs.insert("b".to_string(), ColumnValue::Blob(vec![1, 2]));
         let cmd = WriteCommand::insert(99, attrs);
-        if let WriteCommand::Insert {
-            entity_id,
-            attributes,
-            attributes_int,
-            attributes_blob,
-        } = cmd
-        {
+        if let WriteCommand::Insert { entity_id, attributes, attributes_int, attributes_blob } = cmd {
             assert_eq!(entity_id, 99);
             assert_eq!(attributes.get("s"), Some(&"foo".to_string()));
             assert_eq!(attributes_int.get("i"), Some(&42));

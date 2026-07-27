@@ -8,6 +8,8 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 use std::vec::Vec;
 
+use cd_db as cdDB;
+
 use cdDB::core::commands::{ColumnValue, WriteCommand};
 use cdDB::io::wal::NoopWal;
 use cdDB::{CdDBDispatcher, Query};

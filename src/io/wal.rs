@@ -1,3 +1,4 @@
+use std::io::Write;
 use crate::core::commands::WriteCommand;
 use crate::io::platform::FileSystem;
 use alloc::string::String;
@@ -39,8 +40,8 @@ impl Default for FlushConfigBuilder {
 impl FlushConfigBuilder {
     pub fn new() -> Self {
         Self {
-            batch_size_bytes: crate::covopt_param!("WAL_BATCH_SIZE", 204428, 4096..1048576),
-            ttl_micros: 10_000,
+            batch_size_bytes: 65536,
+            ttl_micros: 10000,
             expert_mode: false,
         }
     }
@@ -143,21 +144,17 @@ pub struct StdWal {
     pub fs: Arc<dyn FileSystem>,
     #[doc = " The WAL mode (Sync vs Async)."]
     pub mode: WalMode,
-    #[doc = " Shared writer to the underlying file."]
+    #[doc = " Shared writer handle to the underlying file."]
     #[cfg(feature = "std")]
-    pub writer: Arc<crate::core::Mutex<Option<std::io::BufWriter<std::fs::File>>>>,
-    #[doc = " Buffer for async batched writes."]
+    pub file: arc_swap::ArcSwapOption<std::fs::File>,
+    #[doc = " Channel sender for async batched writes."]
     #[cfg(feature = "std")]
-    pub async_buffer: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    #[doc = " Condvar for waking up the async flusher thread."]
-    #[cfg(feature = "std")]
-    pub condvar: Arc<std::sync::Condvar>,
+    pub async_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
 }
 impl StdWal {
     #[doc = " Creates a new `StdWal` at the specified path and starts background threads if needed."]
     #[doc = ""]
-    #[doc = " Opens (or creates) the WAL file in append mode and wraps it in a 64 KiB"]
-    #[doc = " [`BufWriter`](std::io::BufWriter) protected by a [`Mutex`](crate::core::Mutex)."]
+    #[doc = " Opens (or creates) the WAL file in append mode."]
     #[doc = ""]
     #[doc = " # Note"]
     #[doc = ""]
@@ -173,11 +170,8 @@ impl StdWal {
                 .append(true)
                 .open(&path)
                 .ok()
-                .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
-            let writer = Arc::new(crate::core::Mutex::new(file_opt));
-            let async_buffer =
-                Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::with_capacity(10000)));
-            let condvar = Arc::new(std::sync::Condvar::new());
+                .map(Arc::new);
+
             let is_async = matches!(
                 mode,
                 WalMode::Async100ms
@@ -186,10 +180,12 @@ impl StdWal {
                         ..
                     }
             );
-            if is_async {
-                let bg_writer = Arc::clone(&writer);
-                let bg_buffer = Arc::clone(&async_buffer);
-                let bg_condvar = Arc::clone(&condvar);
+
+            let file = arc_swap::ArcSwapOption::new(file_opt.clone());
+
+            let async_tx = if is_async {
+                let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+                let bg_file = file_opt;
                 let (target_interval, batch_size) = match mode {
                     WalMode::Async100ms => (std::time::Duration::from_millis(1), 64 * 1024),
                     WalMode::Custom {
@@ -203,52 +199,41 @@ impl StdWal {
                 };
                 std::thread::spawn(move || {
                     let mut last_fsync = std::time::Instant::now();
-                    loop {
-                        let mut local_buf = Vec::<Vec<u8>>::new();
-                        {
-                            let mut lock = bg_buffer.lock().unwrap();
-                            while lock.is_empty() {
-                                lock = bg_condvar.wait(lock).unwrap();
-                            }
-                            core::mem::swap(&mut local_buf, &mut *lock);
+                    while let Ok(first_buf) = rx.recv() {
+                        let mut local_buf = std::vec![first_buf];
+                        while let Ok(next_buf) = rx.try_recv() {
+                            local_buf.push(next_buf);
                         }
-                        if !local_buf.is_empty() {
-                            let total_bytes: usize = local_buf.iter().map(|b| b.len()).sum();
-                            if total_bytes < batch_size {
-                                let elapsed = last_fsync.elapsed();
-                                if elapsed < target_interval {
-                                    std::thread::sleep(target_interval - elapsed);
-                                    {
-                                        let mut lock = bg_buffer.lock().unwrap();
-                                        if !lock.is_empty() {
-                                            let mut extra_buf = Vec::<Vec<u8>>::new();
-                                            core::mem::swap(&mut extra_buf, &mut *lock);
-                                            local_buf.extend(extra_buf);
-                                        }
-                                    }
+                        let total_bytes: usize = local_buf.iter().map(|b| b.len()).sum();
+                        if total_bytes < batch_size {
+                            let elapsed = last_fsync.elapsed();
+                            if elapsed < target_interval {
+                                std::thread::sleep(target_interval - elapsed);
+                                while let Ok(next_buf) = rx.try_recv() {
+                                    local_buf.push(next_buf);
                                 }
                             }
-                            let mut w_lock = bg_writer.lock().unwrap();
-                            if let Some(w) = w_lock.as_mut() {
-                                use std::io::Write;
-                                for buf in local_buf {
-                                    let _ = w.write_all(&buf);
-                                }
-                                let _ = w.flush();
-                                let _ = w.get_ref().sync_data();
-                                last_fsync = std::time::Instant::now();
+                        }
+                        if let Some(ref f) = bg_file {
+                            for buf in &local_buf {
+                                let _ = (&**f).write_all(buf);
                             }
+                            let _ = f.sync_data();
+                            last_fsync = std::time::Instant::now();
                         }
                     }
                 });
-            }
+                Some(tx)
+            } else {
+                None
+            };
+
             Self {
                 path,
                 fs,
                 mode,
-                writer,
-                async_buffer,
-                condvar,
+                file,
+                async_tx,
             }
         }
         #[cfg(not(feature = "std"))]
@@ -261,11 +246,9 @@ impl WalProvider for StdWal {
     #[doc = " The command is length-prefixed (4-byte little-endian `u32`) before being"]
     #[doc = " written.  The write path depends on the configured [`WalMode`]:"]
     #[doc = ""]
-    #[doc = " - **[`WalMode::Sync`]**: writes directly to the `BufWriter`, flushes the"]
-    #[doc = "   user-space buffer, and calls `sync_data` before returning."]
+    #[doc = " - **[`WalMode::Sync`]**: writes directly to the file and calls `sync_data` before returning."]
     #[doc = " - **[`WalMode::Async100ms`]**: pushes the encoded bytes into"]
-    #[doc = "   `async_buffer` and signals the background flusher thread via `condvar`;"]
-    #[doc = "   returns immediately without waiting for the disk write to complete."]
+    #[doc = "   the `async_tx` lock-free channel queue; returns immediately."]
     #[doc = ""]
     #[doc = " # Errors"]
     #[doc = ""]
@@ -278,26 +261,13 @@ impl WalProvider for StdWal {
         buf.extend_from_slice(&bytes);
         #[cfg(feature = "std")]
         {
-            let is_async = matches!(
-                self.mode,
-                WalMode::Async100ms
-                    | WalMode::Custom {
-                        durability: DurabilityMode::Relaxed(_),
-                        ..
-                    }
-            );
-            if is_async {
-                let mut lock = self.async_buffer.lock().unwrap();
-                lock.push(buf);
-                self.condvar.notify_one();
+            if let Some(ref tx) = self.async_tx {
+                let _ = tx.send(buf);
                 return Ok(());
             }
-            let mut lock = self.writer.lock().unwrap();
-            if let Some(w) = lock.as_mut() {
-                use std::io::Write;
-                w.write_all(&buf).map_err(|e| e.to_string())?;
-                w.flush().map_err(|e| e.to_string())?;
-                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            if let Some(f) = self.file.load_full() {
+                (&*f).write_all(&buf).map_err(|e| e.to_string())?;
+                f.sync_data().map_err(|e| e.to_string())?;
                 return Ok(());
             }
         }
@@ -307,13 +277,10 @@ impl WalProvider for StdWal {
     #[doc = ""]
     #[doc = " All commands are serialised into one contiguous buffer (each"]
     #[doc = " length-prefixed with a 4-byte little-endian `u32`) before the buffer is"]
-    #[doc = " handed off.  This minimises the number of `fdatasync` calls under"]
-    #[doc = " [`WalMode::Sync`] and reduces lock contention under"]
-    #[doc = " [`WalMode::Async100ms`] compared to calling [`append`](Self::append)"]
-    #[doc = " in a loop."]
+    #[doc = " handed off."]
     #[doc = ""]
     #[doc = " If `commands` is empty the method returns `Ok(())` without touching the"]
-    #[doc = " file or the async buffer."]
+    #[doc = " file."]
     #[doc = ""]
     #[doc = " # Errors"]
     #[doc = ""]
@@ -329,26 +296,13 @@ impl WalProvider for StdWal {
         if !buf.is_empty() {
             #[cfg(feature = "std")]
             {
-                let is_async = matches!(
-                    self.mode,
-                    WalMode::Async100ms
-                        | WalMode::Custom {
-                            durability: DurabilityMode::Relaxed(_),
-                            ..
-                        }
-                );
-                if is_async {
-                    let mut lock = self.async_buffer.lock().unwrap();
-                    lock.push(buf);
-                    self.condvar.notify_one();
+                if let Some(ref tx) = self.async_tx {
+                    let _ = tx.send(buf);
                     return Ok(());
                 }
-                let mut lock = self.writer.lock().unwrap();
-                if let Some(w) = lock.as_mut() {
-                    use std::io::Write;
-                    w.write_all(&buf).map_err(|e| e.to_string())?;
-                    w.flush().map_err(|e| e.to_string())?;
-                    w.get_ref().sync_data().map_err(|e| e.to_string())?;
+                if let Some(f) = self.file.load_full() {
+                    (&*f).write_all(&buf).map_err(|e| e.to_string())?;
+                    f.sync_data().map_err(|e| e.to_string())?;
                     return Ok(());
                 }
             }
@@ -359,38 +313,19 @@ impl WalProvider for StdWal {
     }
     #[doc = " Forces an explicit flush and `sync_data` of all buffered WAL data to disk."]
     #[doc = ""]
-    #[doc = " In both [`WalMode::Sync`] and [`WalMode::Async100ms`] this acquires the"]
-    #[doc = " writer lock, flushes the `BufWriter`'s user-space buffer, and then calls"]
-    #[doc = " `sync_data` on the underlying [`File`](std::fs::File) to ensure all"]
-    #[doc = " kernel-buffered writes are persisted before returning."]
-    #[doc = ""]
-    #[doc = " > **Note**: In async mode, entries that are still queued in"]
-    #[doc = " > `async_buffer` and have not yet been drained by the background thread"]
-    #[doc = " > will **not** be covered by this checkpoint.  The background thread"]
-    #[doc = " > handles those independently."]
-    #[doc = ""]
     #[doc = " # Errors"]
     #[doc = ""]
     #[doc = " Returns an `Err(String)` if the flush or `sync_data` fails."]
     fn checkpoint(&self) -> Result<(), String> {
         #[cfg(feature = "std")]
         {
-            let mut lock = self.writer.lock().unwrap();
-            if let Some(w) = lock.as_mut() {
-                use std::io::Write;
-                w.flush().map_err(|e| e.to_string())?;
-                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            if let Some(f) = self.file.load_full() {
+                f.sync_data().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     }
     #[doc = " Reads the entire WAL file as a raw byte vector."]
-    #[doc = ""]
-    #[doc = " Before delegating to the [`FileSystem`] layer, this method flushes the"]
-    #[doc = " `BufWriter`'s user-space buffer so that any in-memory buffered data is"]
-    #[doc = " written to the OS before the file is read back.  The returned bytes"]
-    #[doc = " contain the raw, length-prefixed encoded [`WriteCommand`] records exactly"]
-    #[doc = " as they were written."]
     #[doc = ""]
     #[doc = " # Errors"]
     #[doc = ""]
@@ -398,10 +333,8 @@ impl WalProvider for StdWal {
     fn read_all(&self) -> Result<Vec<u8>, String> {
         #[cfg(feature = "std")]
         {
-            let mut lock = self.writer.lock().unwrap();
-            if let Some(w) = lock.as_mut() {
-                use std::io::Write;
-                let _ = w.flush();
+            if let Some(f) = self.file.load_full() {
+                let _ = f.sync_data();
             }
         }
         Ok(self.fs.read(&self.path)?)
@@ -456,7 +389,7 @@ mod tests {
         let path = "test_wal_fallback.log".to_string();
         let _ = std::fs::remove_file(&path);
         let wal = StdWal::new(path.clone(), fs, WalMode::Sync);
-        *wal.writer.lock().unwrap() = None;
+        wal.file.store(None);
         let cmd = WriteCommand::Delete { entity_id: 1 };
         wal.append(&cmd).unwrap();
         wal.append_batch(&[&cmd]).unwrap();

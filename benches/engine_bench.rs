@@ -8,6 +8,8 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 use std::vec::Vec;
 
+use cd_db as cdDB;
+
 use cdDB::core::commands::{ColumnValue, WriteCommand};
 use cdDB::io::wal::NoopWal;
 use cdDB::{CdDBDispatcher, Query};
@@ -52,6 +54,7 @@ fn run_workload(pattern: AccessPattern, read_ratio_percent: u8) -> BenchResult {
         let zipf = Zipf::new(DATASET_SIZE, 0.99).unwrap();
         let mut ops_data = Vec::with_capacity(OPS_PER_THREAD);
         for i in 0..OPS_PER_THREAD {
+            let i = std::hint::black_box(i);
             let key = match pattern {
                 AccessPattern::Uniform => uniform.sample(&mut rng),
                 AccessPattern::Zipf => zipf.sample(&mut rng) as u64,
@@ -89,6 +92,8 @@ fn run_workload(pattern: AccessPattern, read_ratio_percent: u8) -> BenchResult {
                 barrier_clone.wait();
 
                 for (i, &(key, is_read)) in ops_data.iter().enumerate() {
+                    let i = std::hint::black_box(i);
+                    let is_read = std::hint::black_box(is_read);
                     let measure_latency = i % 100 == 0;
                     if is_read {
                         let op_start = if measure_latency {
@@ -97,8 +102,8 @@ fn run_workload(pattern: AccessPattern, read_ratio_percent: u8) -> BenchResult {
                             None
                         };
                         reads += 1;
-                        let session = query.session().with_bypass_l1_cache(is_high_write);
-                        let _ = session.get_int(key as usize, "v");
+                        let res = query.get_int(std::hint::black_box(key as usize), "v");
+                        std::hint::black_box(res);
                         if let Some(start) = op_start {
                             let elapsed = start.elapsed().as_nanos() as u64;
                             let _ = hist.record(elapsed);

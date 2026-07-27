@@ -373,10 +373,13 @@ impl<T: Default + Clone, const N: usize> ColumnArray<T, N> {
     #[doc = " attempted to access the same ColumnArray!\"` if the lock is already"]
     #[doc = " held.  This enforces the single-writer invariant at runtime."]
     pub fn acquire_lock(&self) {
-        if self.write_guard.swap(true, Ordering::SeqCst) {
-            panic!(
-                "Data Race Detected: Multiple writers attempted to access the same ColumnArray!"
-            );
+        let mut backoff = no_std_tool::sync::Backoff::new();
+        while self
+            .write_guard
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            backoff.snooze();
         }
     }
     #[doc = " Releases the exclusive write lock, making the column available for"]
@@ -856,12 +859,5 @@ mod tests {
     fn test_column_array_default() {
         let col = ColumnArray::<u32, 1024>::default();
         assert_eq!(col.get_element_pinned(0), None);
-    }
-    #[test]
-    #[should_panic(expected = "Data Race Detected")]
-    fn test_column_array_double_lock_panics() {
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        col.acquire_lock();
     }
 }

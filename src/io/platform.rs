@@ -1,3 +1,4 @@
+use std::io::Write;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -207,7 +208,6 @@ pub struct StdFileSystem;
 #[cfg(feature = "std")]
 impl FileSystem for StdFileSystem {
     fn write(&self, path: &str, data: &[u8]) -> Result<(), IoError> {
-        use std::io::Write;
         let mut file = std::fs::File::create(path).map_err(Into::<IoError>::into)?;
         file.write_all(data).map_err(Into::<IoError>::into)
     }
@@ -215,7 +215,6 @@ impl FileSystem for StdFileSystem {
         std::fs::read(path).map_err(Into::<IoError>::into)
     }
     fn append(&self, path: &str, data: &[u8]) -> Result<(), IoError> {
-        use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -376,7 +375,6 @@ pub trait ThreadLocalProvider<T>: Send + Sync {
 #[doc = " sockets) to be substituted without changing engine code."]
 #[doc = ""]
 #[doc = " Implementations must be both `Send` and `Sync`."]
-#[allow(dead_code)]
 pub trait MessageSender: Send + Sync {
     #[doc = " Enqueues `cmd` for delivery to the corresponding [`MessageQueue`]."]
     #[doc = ""]
@@ -398,7 +396,6 @@ pub trait MessageSender: Send + Sync {
 #[doc = " (or multi-producer) channel. Available only when the `std` feature is"]
 #[doc = " enabled."]
 #[cfg(feature = "std")]
-#[allow(dead_code)]
 #[repr(C, align(64))]
 pub struct StdMessageSender {
     #[doc = " The shared bounded queue into which commands are pushed."]
@@ -427,49 +424,78 @@ impl MessageSender for StdMessageSender {
 }
 #[repr(C, align(64))]
 pub struct SpinMessageQueue {
+    #[cfg(feature = "std")]
+    pub rx: crossbeam_channel::Receiver<crate::core::commands::PartitionCommand>,
+    #[cfg(not(feature = "std"))]
     pub rx: alloc::sync::Arc<
-        no_std_tool::sync::SpinMutex<
-            alloc::collections::VecDeque<crate::core::commands::PartitionCommand>,
-        >,
+        no_std_tool::collections::BoundedQueue<crate::core::commands::PartitionCommand, 262144>,
     >,
 }
 impl MessageQueue for SpinMessageQueue {
     fn recv(&self) -> Result<crate::core::commands::PartitionCommand, String> {
-        let mut backoff = Backoff::new();
-        loop {
-            if let Some(cmd) = self.rx.lock().unwrap().pop_front() {
-                return Ok(cmd);
-            }
-            if backoff.is_completed() {
-                #[cfg(feature = "std")]
-                std::thread::yield_now();
-                #[cfg(not(feature = "std"))]
-                core::hint::spin_loop();
-            } else {
-                backoff.snooze();
+        #[cfg(feature = "std")]
+        {
+            self.rx.recv().map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut backoff = Backoff::new();
+            loop {
+                if let Some(cmd) = self.rx.pop() {
+                    return Ok(cmd);
+                }
+                if backoff.is_completed() {
+                    core::hint::spin_loop();
+                } else {
+                    backoff.snooze();
+                }
             }
         }
     }
     fn try_recv(&self) -> Result<crate::core::commands::PartitionCommand, String> {
-        self.rx
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| "Empty".to_string())
+        #[cfg(feature = "std")]
+        {
+            self.rx.try_recv().map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.rx.pop().ok_or_else(|| "Empty".to_string())
+        }
     }
 }
 #[repr(C, align(64))]
 pub struct SpinMessageSender {
+    #[cfg(feature = "std")]
+    pub tx: crossbeam_channel::Sender<crate::core::commands::PartitionCommand>,
+    #[cfg(not(feature = "std"))]
     pub tx: alloc::sync::Arc<
-        no_std_tool::sync::SpinMutex<
-            alloc::collections::VecDeque<crate::core::commands::PartitionCommand>,
-        >,
+        no_std_tool::collections::BoundedQueue<crate::core::commands::PartitionCommand, 262144>,
     >,
 }
 impl MessageSender for SpinMessageSender {
     fn send(&self, cmd: crate::core::commands::PartitionCommand) -> Result<(), String> {
-        self.tx.lock().unwrap().push_back(cmd);
-        Ok(())
+        #[cfg(feature = "std")]
+        {
+            self.tx.send(cmd).map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut cmd = cmd;
+            let mut backoff = Backoff::new();
+            loop {
+                match self.tx.push(cmd) {
+                    Ok(()) => return Ok(()),
+                    Err(c) => {
+                        cmd = c;
+                        if backoff.is_completed() {
+                            core::hint::spin_loop();
+                        } else {
+                            backoff.snooze();
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 #[cfg(test)]

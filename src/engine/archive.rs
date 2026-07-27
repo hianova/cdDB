@@ -1,3 +1,4 @@
+use std::io::Write;
 #[cfg(feature = "std")]
 use crate::core::commands::WriteCommand;
 #[cfg(feature = "std")]
@@ -11,7 +12,6 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "std")]
 use std::fs::OpenOptions;
 #[cfg(feature = "std")]
-use std::io::Write;
 #[doc = " A Cold Storage Archiver to persist old cdDB records for Digital Preservation."]
 #[doc = " Supports cryptographic provenance hashing to prevent bit-rot and tampering."]
 #[cfg(feature = "std")]

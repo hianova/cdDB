@@ -1,5 +1,6 @@
 use core::marker::PhantomData;
 use alloc::string::String;
+use alloc::boxed::Box;
 use crate::engine::dispatcher::CdDBDispatcher;
 use crate::core::commands::{Attributes, WriteCommand};
 use crate::core::query::{QueryNode, QueryResult};
@@ -66,9 +67,9 @@ where
 
         let cmd = WriteCommand::Insert {
             entity_id,
-            attributes: Attributes::new(),
+            attributes: Box::new(Attributes::new()),
             attributes_int: Attributes::new(),
-            attributes_blob,
+            attributes_blob: Box::new(attributes_blob),
         };
 
         let tx = self.dispatcher.register_partition(self.partition_name.clone());

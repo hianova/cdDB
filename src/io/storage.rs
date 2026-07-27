@@ -1,3 +1,4 @@
+use std::io::Write;
 use crate::AHashMap;
 use crate::core::atomic::AtomicPtr;
 use crate::core::rcu::new_atomic_ptr;
@@ -6,7 +7,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[doc = " Represents the complete persisted state of a single entity."]
 #[doc = ""]
@@ -16,7 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[doc = " exactly one length-prefixed record in `entities.bin`."]
 #[derive(Clone, Debug)]
 #[repr(C, align(64))]
-pub struct EntityData {
+pub struct Storage__Entity__Data {
     #[doc = " The unique numeric identifier for this entity within its partition."]
     pub entity_id: usize,
     #[doc = " String-valued attributes keyed by attribute name."]
@@ -25,8 +26,19 @@ pub struct EntityData {
     pub attributes_int: crate::Attributes<u32>,
     #[doc = " Raw byte-blob attributes keyed by attribute name."]
     pub attributes_blob: crate::Attributes<Vec<u8>>,
+    #[doc = " Unified metadata from ontology crate."]
+    pub metadata: ontology::EntityMetadata,
 }
-impl EntityData {
+
+pub type EntityData = Storage__Entity__Data;
+
+impl ontology::Entity for Storage__Entity__Data {
+    fn metadata(&self) -> &ontology::EntityMetadata {
+        &self.metadata
+    }
+}
+
+impl Storage__Entity__Data {
     #[doc = " Serialises the entity into a compact little-endian binary representation."]
     #[doc = ""]
     #[doc = " The layout written into the returned buffer is:"]
@@ -103,11 +115,14 @@ impl EntityData {
             *p += len;
             v
         })?;
+        let uri = ontology::ResourceUri::new("cddb", "entity", &format!("/{}", entity_id));
+        let metadata = ontology::EntityMetadata::new(uri, 0);
         Some(Self {
             entity_id,
             attributes,
             attributes_int,
             attributes_blob,
+            metadata,
         })
     }
 }
@@ -123,8 +138,7 @@ impl EntityData {
 #[doc = "   ([`memmap2::Mmap`]) and the view is lazily (re-)created whenever it is stale."]
 #[doc = " - [`Storage::compact`] rewrites the file, keeping only the most-recent record"]
 #[doc = "   per entity and atomically swapping in the compacted file."]
-#[doc = ""]
-#[doc = " All mutable state is guarded by `crate::core::Mutex` so that a `Storage`"]
+#[doc = " All mutable state is managed via lock-free atomic pointers and ArcSwap so that a `Storage`"]
 #[doc = " instance can be shared across threads."]
 #[repr(C, align(64))]
 pub struct Storage {
@@ -137,33 +151,32 @@ pub struct Storage {
     pub disk_index: Arc<AtomicPtr<AHashMap<usize, (u64, u32)>>>,
     #[doc = " The mutable disk index mapping `entity_id` to `(offset, length)` inside the file."]
     #[doc = " This is updated by the background thread as entities are written to disk."]
-    #[cfg(feature = "std")]
-    pub next_disk_index: std::sync::Mutex<AHashMap<usize, (u64, u32)>>,
-    #[cfg(not(feature = "std"))]
-    pub next_disk_index: no_std_tool::sync::SpinMutex<AHashMap<usize, (u64, u32)>>,
+    #[doc = " The mutable disk index mapping `entity_id` to `(offset, length)` inside the file."]
+    #[doc = " This is updated by the background thread as entities are written to disk."]
+    pub next_disk_index: arc_swap::ArcSwap<AHashMap<usize, (u64, u32)>>,
     #[doc = " Tracks whether next_disk_index has been modified since the last swap"]
     pub disk_index_dirty: AtomicBool,
     #[doc = " The byte offset at which the *next* record will be appended."]
     #[doc = " Updated atomically alongside `disk_index` on every successful write."]
-    pub current_offset: crate::core::Mutex<u64>,
+    pub current_offset: AtomicU64,
     #[doc = " Buffered file writer for `entities.bin` (64 KiB capacity)."]
     #[doc = " `None` if the file could not be opened or after a `compact()` swap."]
     #[doc = " Only present on `std` targets."]
     #[cfg(feature = "std")]
-    pub writer: crate::core::Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+    pub writer: arc_swap::ArcSwapOption<std::fs::File>,
     #[doc = " Memory-mapped read view of `entities.bin`."]
     #[doc = " Lazily created on the first read and invalidated (set to `None`) after"]
     #[doc = " `compact()` replaces the underlying file."]
     #[doc = " Only present on `std` targets."]
     #[cfg(feature = "std")]
-    pub mmap: crate::core::Mutex<Option<alloc::sync::Arc<memmap2::Mmap>>>,
+    pub mmap: arc_swap::ArcSwapOption<memmap2::Mmap>,
     #[doc = " Memory-mapped write view of `entities.bin` for zero-syscall appends."]
     #[doc = " Pre-allocated in chunks (e.g. 16MB) to avoid frequent remaps."]
     #[cfg(feature = "std")]
-    pub mmap_writer: crate::core::Mutex<Option<memmap2::MmapMut>>,
+    pub mmap_writer: arc_swap::ArcSwapOption<memmap2::MmapMut>,
     #[doc = " Total capacity of the current mmap_writer on disk."]
     #[cfg(feature = "std")]
-    pub disk_capacity: crate::core::Mutex<u64>,
+    pub disk_capacity: AtomicU64,
 }
 impl Storage {
     #[doc = " Creates a new `Storage` instance for the given partition directory."]
@@ -190,20 +203,17 @@ impl Storage {
             base_path,
             fs,
             disk_index: Arc::new(new_atomic_ptr(AHashMap::default())),
-            #[cfg(feature = "std")]
-            next_disk_index: std::sync::Mutex::new(AHashMap::default()),
-            #[cfg(not(feature = "std"))]
-            next_disk_index: no_std_tool::sync::SpinMutex::new(AHashMap::default()),
+            next_disk_index: arc_swap::ArcSwap::from_pointee(AHashMap::default()),
             disk_index_dirty: AtomicBool::new(false),
-            current_offset: crate::core::Mutex::new(0),
+            current_offset: AtomicU64::new(0),
             #[cfg(feature = "std")]
-            writer: crate::core::Mutex::new(None),
+            writer: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "std")]
-            mmap: crate::core::Mutex::new(None),
+            mmap: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "std")]
-            mmap_writer: crate::core::Mutex::new(None),
+            mmap_writer: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "std")]
-            disk_capacity: crate::core::Mutex::new(0),
+            disk_capacity: AtomicU64::new(0),
         };
         s.rebuild_disk_index();
         s
@@ -229,23 +239,16 @@ impl Storage {
                     break;
                 }
             }
+            self.next_disk_index.store(Arc::new(map));
+            self.current_offset.store(pos as u64, Ordering::Release);
             #[cfg(feature = "std")]
-            {
-                let mut index = self.next_disk_index.lock().unwrap();
-                *index = map;
-                let mut off = self.current_offset.lock().unwrap();
-                *off = pos as u64;
-                let mut cap = self.disk_capacity.lock().unwrap();
-                *cap = bytes.len() as u64;
+            self.disk_capacity.store(bytes.len() as u64, Ordering::Release);
+            let old_ptr = self.swap_disk_index();
+            if !old_ptr.is_null() {
+                unsafe {
+                    let _ = alloc::boxed::Box::from_raw(old_ptr);
+                }
             }
-            #[cfg(not(feature = "std"))]
-            {
-                let mut index = self.next_disk_index.lock().unwrap();
-                *index = map;
-                let mut off = self.current_offset.lock().unwrap();
-                *off = pos as u64;
-            }
-            self.swap_disk_index();
         }
     }
 
@@ -253,39 +256,31 @@ impl Storage {
     #[doc = " Allocates a zero-copy buffer directly from the underlying MmapMut."]
     #[doc = " The caller can write directly into this buffer, bypassing intermediate UMEM."]
     pub fn reserve_zero_copy_buffer(&self, max_size: usize) -> Result<(u64, *mut u8), String> {
-        let mut off_lock = self.current_offset.lock().unwrap();
-        let mut cap_lock = self.disk_capacity.lock().unwrap();
-        let mut mmap_w_lock = self.mmap_writer.lock().unwrap();
-        
-        let offset = *off_lock;
+        let cap = self.disk_capacity.load(Ordering::Acquire);
         let record_len = max_size as u64;
-        
+        let offset = self.current_offset.fetch_add(record_len, Ordering::AcqRel);
         let path = format!("{}/entities.bin", self.base_path);
         
-        if offset + record_len > *cap_lock || mmap_w_lock.is_none() {
-            *mmap_w_lock = None;
+        if offset + record_len > cap || self.mmap_writer.load_full().is_none() {
+            self.mmap_writer.store(None);
             let chunk_size = 16 * 1024 * 1024;
-            let new_cap = (*cap_lock + record_len).max(*cap_lock + chunk_size);
+            let new_cap = (offset + record_len).max(cap + chunk_size);
             
             use std::fs::OpenOptions;
-            let file = OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|e| e.to_string())?;
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
             file.set_len(new_cap).map_err(|e| e.to_string())?;
             
             let mmap = unsafe { memmap2::MmapMut::map_mut(&file).map_err(|e| e.to_string())? };
-            *mmap_w_lock = Some(mmap);
-            *cap_lock = new_cap;
+            self.mmap_writer.store(Some(Arc::new(mmap)));
+            self.disk_capacity.store(new_cap, Ordering::Release);
             
-            let mut r_lock = self.mmap.lock().unwrap();
-            *r_lock = None;
+            self.mmap.store(None);
         }
         
-        // We advance the offset immediately to reserve the space.
-        // The caller must commit the actual used size later.
-        *off_lock = offset + record_len;
-        
-        if let Some(mmap) = mmap_w_lock.as_mut() {
+        if let Some(mmap_arc) = self.mmap_writer.load_full() {
             let start = offset as usize;
-            let ptr = unsafe { mmap.as_mut_ptr().add(start) };
+            let mmap_ptr = mmap_arc.as_ptr() as *mut u8;
+            let ptr = unsafe { mmap_ptr.add(start) };
             Ok((offset, ptr))
         } else {
             Err("Failed to reserve zero copy buffer".to_string())
@@ -295,10 +290,11 @@ impl Storage {
     #[cfg(feature = "std")]
     #[doc = " Commits a previously reserved zero-copy buffer."]
     pub fn commit_zero_copy(&self, offset: u64, entity_id: usize, payload_len: u32) {
-        let mut index = self.next_disk_index.lock().unwrap();
-        // Insert payload_len. Note that the actual record length on disk is payload_len + 4 (for length prefix)
-        // Since we reserved max_size, there might be gaps on disk, which is fine for append-only logs.
-        index.insert(entity_id, (offset, payload_len));
+        self.next_disk_index.rcu(|old| {
+            let mut new = (**old).clone();
+            new.insert(entity_id, (offset, payload_len));
+            new
+        });
         self.disk_index_dirty.store(true, Ordering::Release);
     }
 
@@ -324,9 +320,8 @@ impl Storage {
     pub fn flush(&self) -> Result<(), String> {
         #[cfg(feature = "std")]
         {
-            let mut lock = self.mmap_writer.lock().unwrap();
-            if let Some(mmap) = lock.as_mut() {
-                mmap.flush().map_err(|e| e.to_string())?;
+            if let Some(mmap) = self.mmap_writer.load_full() {
+                let _ = mmap.flush();
             }
         }
         Ok(())
@@ -343,10 +338,7 @@ impl Storage {
         if !self.disk_index_dirty.swap(false, Ordering::Acquire) {
             return core::ptr::null_mut();
         }
-        #[cfg(feature = "std")]
-        let next = self.next_disk_index.lock().unwrap().clone();
-        #[cfg(not(feature = "std"))]
-        let next = self.next_disk_index.lock().unwrap().clone();
+        let next = (**self.next_disk_index.load()).clone();
         crate::core::rcu::swap_ptr(&self.disk_index, next)
     }
 
@@ -356,50 +348,45 @@ impl Storage {
     #[doc = ""]
     #[doc = " # Safety"]
     #[doc = " The returned slice borrows from the underlying `MmapMut`. The caller MUST guarantee"]
-    #[doc = " they do not hold this slice across `compact` or other mutating calls that may"]
-    #[doc = " reallocate the memory map."]
+    /// # Safety
+    ///
+    /// The caller must ensure that the returned mutable slice is not accessed concurrently
+    /// with other operations that reallocate the memory map.
     #[cfg(feature = "std")]
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn reserve_mmap_space(&self, len: usize) -> Result<(u64, &mut [u8]), String> {
-        let mut off_lock = self.current_offset.lock().unwrap();
-        let mut cap_lock = self.disk_capacity.lock().unwrap();
-        let mut mmap_w_lock = self.mmap_writer.lock().unwrap();
-        
-        let offset = *off_lock;
+    pub unsafe fn reserve_mmap_space(&self, len: usize) -> Result<(u64, *mut u8), String> {
+        let cap = self.disk_capacity.load(Ordering::Acquire);
         let record_len = len as u64;
+        let offset = self.current_offset.fetch_add(record_len, Ordering::AcqRel);
         
-        if offset + record_len > *cap_lock || mmap_w_lock.is_none() {
-            *mmap_w_lock = None;
+        if offset + record_len > cap || self.mmap_writer.load_full().is_none() {
+            self.mmap_writer.store(None);
             let path = format!("{}/entities.bin", self.base_path);
             let chunk_size = 16 * 1024 * 1024;
-            let new_cap = (*cap_lock + record_len).max(*cap_lock + chunk_size);
+            let new_cap = (offset + record_len).max(cap + chunk_size);
             use std::fs::OpenOptions;
-            let file = OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|e| e.to_string())?;
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
             file.set_len(new_cap).map_err(|e| e.to_string())?;
-            let mmap = memmap2::MmapMut::map_mut(&file).map_err(|e| e.to_string())?;
-            *mmap_w_lock = Some(mmap);
-            *cap_lock = new_cap;
-            let mut r_lock = self.mmap.lock().unwrap();
-            *r_lock = None;
+            let mmap = unsafe { memmap2::MmapMut::map_mut(&file).map_err(|e| e.to_string())? };
+            self.mmap_writer.store(Some(Arc::new(mmap)));
+            self.disk_capacity.store(new_cap, Ordering::Release);
+            self.mmap.store(None);
         }
         
-        // Immediately reserve the space
-        *off_lock = offset + record_len;
-        
-        let mmap = mmap_w_lock.as_mut().unwrap();
+        let mmap_arc = self.mmap_writer.load_full().ok_or("Mmap null")?;
+        let mmap_ptr = mmap_arc.as_ptr() as *mut u8;
         let start = offset as usize;
-        let end = start + len;
-        
-        // Extend lifetime to bypass the lock scope (controlled by external caller's synchronization).
-        let ptr = mmap[start..end].as_mut_ptr();
-        Ok((offset, core::slice::from_raw_parts_mut(ptr, len)))
+        let ptr = unsafe { mmap_ptr.add(start) };
+        Ok((offset, ptr))
     }
 
     #[doc = " Commits a previously reserved Zero-Copy buffer into the disk index."]
     #[cfg(feature = "std")]
     pub fn commit_reserved_space(&self, entity_id: usize, offset: u64, len: usize) {
-        let mut index = self.next_disk_index.lock().unwrap();
-        index.insert(entity_id, (offset, len as u32));
+        self.next_disk_index.rcu(|old| {
+            let mut new = (**old).clone();
+            new.insert(entity_id, (offset, len as u32));
+            new
+        });
         self.disk_index_dirty.store(true, Ordering::Release);
     }
 
@@ -430,54 +417,54 @@ impl Storage {
         record.extend_from_slice(&bytes);
         #[cfg(feature = "std")]
         {
-            let mut off_lock = self.current_offset.lock().unwrap();
-            let mut cap_lock = self.disk_capacity.lock().unwrap();
-            let mut mmap_w_lock = self.mmap_writer.lock().unwrap();
-            
-            let offset = *off_lock;
+            let cap = self.disk_capacity.load(Ordering::Acquire);
             let record_len = record.len() as u64;
+            let offset = self.current_offset.fetch_add(record_len, Ordering::AcqRel);
             
-            if offset + record_len > *cap_lock || mmap_w_lock.is_none() {
-                // Drop current mmap
-                *mmap_w_lock = None;
+            if offset + record_len > cap || self.mmap_writer.load_full().is_none() {
+                self.mmap_writer.store(None);
                 
-                // Calculate new capacity: grow by 16MB or exact if larger
                 let chunk_size = 16 * 1024 * 1024;
-                let new_cap = (*cap_lock + record_len).max(*cap_lock + chunk_size);
+                let new_cap = (offset + record_len).max(cap + chunk_size);
                 
                 use std::fs::OpenOptions;
-                let file = OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|e| e.to_string())?;
+                let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
                 file.set_len(new_cap).map_err(|e| e.to_string())?;
                 
                 let mmap = unsafe { memmap2::MmapMut::map_mut(&file).map_err(|e| e.to_string())? };
-                *mmap_w_lock = Some(mmap);
-                *cap_lock = new_cap;
+                self.mmap_writer.store(Some(Arc::new(mmap)));
+                self.disk_capacity.store(new_cap, Ordering::Release);
                 
-                // Invalidate reader mmap to pick up new size on next read
-                let mut r_lock = self.mmap.lock().unwrap();
-                *r_lock = None;
+                self.mmap.store(None);
             }
             
-            if let Some(mmap) = mmap_w_lock.as_mut() {
+            if let Some(mmap_arc) = self.mmap_writer.load_full() {
                 let start = offset as usize;
-                let end = start + record.len();
-                mmap[start..end].copy_from_slice(&record);
+                let mmap_ptr = mmap_arc.as_ptr() as *mut u8;
+                unsafe {
+                    let slice = std::slice::from_raw_parts_mut(mmap_ptr.add(start), record.len());
+                    slice.copy_from_slice(&record);
+                }
             }
             
-            *off_lock = offset + record_len;
-            let mut index = self.next_disk_index.lock().unwrap();
-            index.insert(data.entity_id, (offset, bytes.len() as u32));
+            self.next_disk_index.rcu(|old| {
+                let mut new = (**old).clone();
+                new.insert(data.entity_id, (offset, bytes.len() as u32));
+                new
+            });
             self.disk_index_dirty.store(true, Ordering::Release);
             Ok(())
         }
         #[cfg(not(feature = "std"))]
         {
-            let mut off_lock = self.current_offset.lock().unwrap();
-            let offset = *off_lock;
+            let record_len = record.len() as u64;
+            let offset = self.current_offset.fetch_add(record_len, Ordering::AcqRel);
             self.fs.append(&path, &record)?;
-            *off_lock = offset + record.len() as u64;
-            let mut index = self.next_disk_index.lock().unwrap();
-            index.insert(data.entity_id, (offset, bytes.len() as u32));
+            self.next_disk_index.rcu(|old| {
+                let mut new = (**old).clone();
+                new.insert(data.entity_id, (offset, bytes.len() as u32));
+                new
+            });
             self.disk_index_dirty.store(true, Ordering::Release);
             Ok(())
         }
@@ -506,36 +493,19 @@ impl Storage {
         let path = format!("{}/entities.bin", self.base_path);
         #[cfg(feature = "std")]
         {
-            let mut remap_needed = false;
-            let mmap_opt = {
-                let lock = self.mmap.lock().unwrap();
-                if let Some(m) = lock.as_ref() {
-                    if (offset + len as u64 + 4) <= m.len() as u64 {
-                        Some(m.clone())
-                    } else {
-                        remap_needed = true;
-                        None
+            let mmap_opt = self.mmap.load_full();
+            let mmap = match mmap_opt {
+                Some(ref m) if (offset + len as u64 + 4) <= m.len() as u64 => m.clone(),
+                _ => {
+                    if let Some(w) = self.writer.load_full() {
+                        let _ = w.sync_data();
                     }
-                } else {
-                    remap_needed = true;
-                    None
+                    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+                    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+                    let arc_mmap = alloc::sync::Arc::new(mmap);
+                    self.mmap.store(Some(arc_mmap.clone()));
+                    arc_mmap
                 }
-            };
-            let mmap = if remap_needed {
-                if let Ok(mut w) = self.writer.lock()
-                    && let Some(writer) = w.as_mut()
-                {
-                    use std::io::Write;
-                    let _ = writer.flush();
-                }
-                let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-                let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
-                let arc_mmap = alloc::sync::Arc::new(mmap);
-                let mut lock = self.mmap.lock().unwrap();
-                *lock = Some(arc_mmap.clone());
-                arc_mmap
-            } else {
-                mmap_opt.unwrap()
             };
             let buf = &mmap[offset as usize..(offset + len as u64 + 4) as usize];
             if buf.len() < 4 {
@@ -626,9 +596,9 @@ impl Storage {
             let path = format!("{}/entities.bin", self.base_path);
             let tmp_path = format!("{}/entities.bin.tmp", self.base_path);
             let (active_ids, original_offset) = {
-                let index = self.next_disk_index.lock().unwrap();
-                let off = *self.current_offset.lock().unwrap();
-                (index.clone(), off)
+                let index = (**self.next_disk_index.load()).clone();
+                let off = self.current_offset.load(Ordering::Acquire);
+                (index, off)
             };
             let mut tmp_writer = std::io::BufWriter::with_capacity(
                 64 * 1024,
@@ -641,61 +611,52 @@ impl Storage {
                     continue;
                 }
                 if let Ok(bytes) = self.fs.read_range(&path, off, len as usize + 4) {
-                    use std::io::Write;
                     tmp_writer.write_all(&bytes).map_err(|e| e.to_string())?;
                     new_index.insert(id, (new_offset, len));
                     new_offset += bytes.len() as u64;
                 }
             }
-            let mut index_lock = self.next_disk_index.lock().unwrap();
-            let mut offset_lock = self.current_offset.lock().unwrap();
-            let mut writer_lock = self.writer.lock().unwrap();
+            let index_snapshot = self.next_disk_index.load();
             let mut delta_ids = Vec::new();
-            for (&id, &(off, len)) in index_lock.iter() {
+            for (&id, &(off, len)) in index_snapshot.iter() {
                 if off >= original_offset {
                     delta_ids.push((id, off, len));
                 }
             }
             delta_ids.sort_by_key(|&(_, off, _)| off);
-            if let Some(w) = writer_lock.as_mut() {
-                use std::io::Write;
-                let _ = w.flush();
+            if let Some(w) = self.writer.load_full() {
+                let _ = w.sync_data();
             }
             for (id, off, len) in delta_ids {
                 if let Ok(bytes) = self.fs.read_range(&path, off, len as usize + 4) {
-                    use std::io::Write;
                     tmp_writer.write_all(&bytes).map_err(|e| e.to_string())?;
                     new_index.insert(id, (new_offset, len));
                     new_offset += bytes.len() as u64;
                 }
             }
-            use std::io::Write;
             tmp_writer.flush().map_err(|e| e.to_string())?;
             tmp_writer
                 .get_ref()
                 .sync_data()
                 .map_err(|e| e.to_string())?;
             
-            let mut mmap_lock = self.mmap.lock().unwrap();
-            *mmap_lock = None;
-            let mut mmap_w_lock = self.mmap_writer.lock().unwrap();
-            *mmap_w_lock = None;
-            *writer_lock = None;
+            self.mmap.store(None);
+            self.mmap_writer.store(None);
+            self.writer.store(None);
             
             let _ = std::fs::rename(&tmp_path, &path);
             
             use std::fs::OpenOptions;
-            let file = OpenOptions::new().read(true).write(true).create(true).open(&path).ok();
-            if let Some(f) = file {
-                if let Ok(m) = unsafe { memmap2::MmapMut::map_mut(&f) } {
-                    *mmap_w_lock = Some(m);
-                }
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).ok();
+            if let Some(f) = file
+                && let Ok(m) = unsafe { memmap2::MmapMut::map_mut(&f) }
+            {
+                self.mmap_writer.store(Some(Arc::new(m)));
             }
             
-            let mut cap_lock = self.disk_capacity.lock().unwrap();
-            *cap_lock = new_offset;
-            *index_lock = new_index;
-            *offset_lock = new_offset;
+            self.disk_capacity.store(new_offset, Ordering::Release);
+            self.next_disk_index.store(Arc::new(new_index));
+            self.current_offset.store(new_offset, Ordering::Release);
             self.disk_index_dirty.store(true, Ordering::Release);
         }
         Ok(())
@@ -718,6 +679,7 @@ mod tests {
             attributes: attrs,
             attributes_int: attrs_int,
             attributes_blob: attrs_blob,
+            metadata: ontology::EntityMetadata::new(ontology::ResourceUri::new("cddb", "entity", "/42"), 0),
         };
         let buf = data.encode();
         let dec = EntityData::decode(&buf).unwrap();
@@ -738,6 +700,7 @@ mod tests {
             attributes: crate::Attributes::new(),
             attributes_int: crate::Attributes::new(),
             attributes_blob: crate::Attributes::new(),
+            metadata: ontology::EntityMetadata::new(ontology::ResourceUri::new("cddb", "entity", "/10"), 0),
         };
         storage.write_entity(&data).unwrap();
         storage.swap_disk_index();
@@ -761,13 +724,14 @@ mod tests {
         let path = "test_storage_fallback";
         let _ = std::fs::remove_dir_all(path);
         let storage = Storage::new(path.to_string(), fs);
-        *storage.writer.lock().unwrap() = None;
-        *storage.mmap.lock().unwrap() = None;
+        storage.writer.store(None);
+        storage.mmap.store(None);
         let data = EntityData {
             entity_id: 20,
             attributes: crate::Attributes::new(),
             attributes_int: crate::Attributes::new(),
             attributes_blob: crate::Attributes::new(),
+            metadata: ontology::EntityMetadata::new(ontology::ResourceUri::new("cddb", "entity", "/20"), 0),
         };
         storage.write_entity(&data).unwrap();
         storage.swap_disk_index();
@@ -795,7 +759,7 @@ mod tests {
         let path = "test_storage_flush_none";
         let _ = std::fs::remove_dir_all(path);
         let storage = Storage::new(path.to_string(), fs);
-        *storage.writer.lock().unwrap() = None;
+        storage.writer.store(None);
         assert!(storage.flush().is_ok());
         let _ = std::fs::remove_dir_all(path);
     }

@@ -30,9 +30,9 @@ impl<'a, const N: usize> CdDBPartition<'a, N> {
         attributes.insert(attr.to_string(), value.to_string());
         let cmd = crate::core::commands::WriteCommand::Insert {
             entity_id,
-            attributes,
+            attributes: alloc::boxed::Box::new(attributes),
             attributes_int: crate::core::commands::Attributes::new(),
-            attributes_blob: crate::core::commands::Attributes::new(),
+            attributes_blob: alloc::boxed::Box::new(crate::core::commands::Attributes::new()),
         };
         self.writer.send(cmd)
     }
@@ -47,9 +47,9 @@ impl<'a, const N: usize> CdDBPartition<'a, N> {
         attributes_blob.insert(attr.to_string(), data);
         let cmd = crate::core::commands::WriteCommand::Insert {
             entity_id,
-            attributes: crate::core::commands::Attributes::new(),
+            attributes: alloc::boxed::Box::new(crate::core::commands::Attributes::new()),
             attributes_int: crate::core::commands::Attributes::new(),
-            attributes_blob,
+            attributes_blob: alloc::boxed::Box::new(attributes_blob),
         };
         self.writer.send(cmd)
     }
@@ -64,9 +64,9 @@ impl<'a, const N: usize> CdDBPartition<'a, N> {
         attributes_int.insert(attr.to_string(), value);
         let cmd = crate::core::commands::WriteCommand::Insert {
             entity_id,
-            attributes: crate::core::commands::Attributes::new(),
+            attributes: alloc::boxed::Box::new(crate::core::commands::Attributes::new()),
             attributes_int,
-            attributes_blob: crate::core::commands::Attributes::new(),
+            attributes_blob: alloc::boxed::Box::new(crate::core::commands::Attributes::new()),
         };
         self.writer.send(cmd)
     }

@@ -1,8 +1,8 @@
 
 
 [package]
-name = "cdDB"
-version = "1.1.0"
+name = "cd_db"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 authors = ["hianova"]
@@ -15,7 +15,7 @@ exclude = [".DS_Store", "/target"]
 
 
 [lib]
-name = "cdDB"
+name = "cd_db"
 path = "src/lib.rs"
 doctest = false
 
@@ -36,15 +36,15 @@ required-features = ["std"]
 
 
 
-[profile.profiling]
-inherits = "release"
-debug = true
-
-
 [dependencies]
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+covopt-macro = { workspace = true }
+no_std_tool_macros = { workspace = true }
+no_std_tool = { workspace = true }
+ontology = { workspace = true }
 sha2 = { workspace = true }
-no_std_tool = { path = "../../core/no_std_tool", version = "1.1.0" }
-dualcache-ff = { path = "../../storage/DualCache-FF", version = "1.1.0", optional = true, default-features = false }
+dualcache-ff = { path = "../../storage/DualCache-FF", version = "2.0.0", optional = true, default-features = false }
 tokio = { workspace = true, features = ["sync", "rt"], optional = true }
 memmap2 = { version = "0.9", optional = true }
 serde = { workspace = true, features = ["derive"] }

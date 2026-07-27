@@ -9,7 +9,8 @@ use crate::core::rcu::{load_clone, swap_ptr};
 use crate::io::platform::FileSystem;
 use crate::io::storage::{EntityData, Storage};
 use crate::io::wal::WalProvider;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -93,49 +94,39 @@ pub struct Partition<const N: usize> {
     #[doc = " File system abstraction."]
     pub fs: Arc<dyn FileSystem>,
 }
+#[doc = " Configuration struct for creating a [`Partition`]."]
+pub struct PartitionConfig<const N: usize> {
+    pub writer_rx: alloc::boxed::Box<dyn crate::io::platform::MessageQueue>,
+    pub columns: Arc<AtomicPtr<Columns<N>>>,
+    pub wal: Arc<dyn WalProvider>,
+    pub workers: Arc<AtomicPtr<WorkerNode>>,
+    pub storage_path: String,
+    pub fs: Arc<dyn FileSystem>,
+    pub shared_pointers: Arc<AtomicPtr<AHashMap<usize, MultiVectorPointer>>>,
+    pub bloom_filter: Arc<AtomicPtr<SimpleBloom<N>>>,
+    pub hot_index: Arc<DualCacheFF<(u32, usize), (), dualcache_ff::core::config::DefaultExponentialPolicy, 64, 4096, 262144, 266304>>,
+    pub partition_id: u32,
+}
+
 impl<const N: usize> Partition<N> {
-    #[doc = " Creates a new `Partition` worker instance."]
-    #[doc = ""]
-    #[doc = " # Arguments"]
-    #[doc = ""]
-    #[doc = " * `writer_rx` — The command channel this partition will drain in its event loop."]
-    #[doc = " * `columns`   — Shared atomic pointer to the columnar data store."]
-    #[doc = " * `wal`       — Write-Ahead Log provider used to persist commands before applying them."]
-    #[doc = " * `workers`   — QSBR worker list shared across all partition threads."]
-    #[doc = " * `storage_path` — File-system path for the on-disk storage of this partition."]
-    #[doc = " * `fs`        — File-system abstraction (allows injection of in-memory FS for tests)."]
-    #[doc = " * `shared_pointers` — Atomic pointer to the global entity-pointer map (RCU-managed)."]
-    #[doc = " * `bloom_filter`    — Atomic pointer to the Bloom filter for fast existence checks."]
-    #[doc = " * `hot_index`       — Dual-cache heat tracker shared with the query path."]
-    #[doc = " * `partition_id`    — Numeric identifier of this partition within the database."]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        writer_rx: alloc::boxed::Box<dyn crate::io::platform::MessageQueue>,
-        columns: Arc<AtomicPtr<Columns<N>>>,
-        wal: Arc<dyn WalProvider>,
-        workers: Arc<AtomicPtr<WorkerNode>>,
-        storage_path: String,
-        fs: Arc<dyn FileSystem>,
-        shared_pointers: Arc<AtomicPtr<AHashMap<usize, MultiVectorPointer>>>,
-        bloom_filter: Arc<AtomicPtr<SimpleBloom<N>>>,
-        hot_index: Arc<DualCacheFF<(u32, usize), (), dualcache_ff::core::config::DefaultExponentialPolicy, 64, 4096, 262144, 266304>>,
-        partition_id: u32,
-    ) -> Self {
-        let storage = Arc::new(Storage::new(storage_path, fs.clone()));
+    #[doc = " Creates a new [`Partition`] instance initialized with its memory stores,"]
+    #[doc = " WAL provider, and QSBR manager."]
+    pub fn new(cfg: PartitionConfig<N>) -> Self {
+        let storage = Arc::new(Storage::new(cfg.storage_path, cfg.fs.clone()));
         let bloom_bits = 1024 * 1024;
         Self {
-            columns,
-            shared_pointers,
-            writer_rx,
-            wal,
-            qsbr: QsbrManager::new(workers),
+            columns: cfg.columns,
+            shared_pointers: cfg.shared_pointers,
+            writer_rx: cfg.writer_rx,
+            wal: cfg.wal,
+            qsbr: QsbrManager::new(cfg.workers),
             storage,
-            hot_index,
-            partition_id,
-            bloom_filter,
+            hot_index: cfg.hot_index,
+            partition_id: cfg.partition_id,
+            bloom_filter: cfg.bloom_filter,
             bloom_count: 0,
             bloom_bits,
-            fs,
+            fs: cfg.fs,
         }
     }
     #[doc = " Inserts `entity_id` into the Bloom filter and triggers a rebuild when the filter"]
@@ -146,7 +137,7 @@ impl<const N: usize> Partition<N> {
             bloom.insert(&entity_id);
             self.bloom_count += 1;
         }
-        let rebuild_pct = crate::covopt_param!("BLOOM_REBUILD_PCT", 71, 50..95);
+        let rebuild_pct = 70;
         if self.bloom_count > (self.bloom_bits * rebuild_pct / 100) {
             self.rebuild_bloom_filter();
         }
@@ -159,10 +150,7 @@ impl<const N: usize> Partition<N> {
         let new_bloom = SimpleBloom::<N>::new_boxed();
         let mut count = 0;
         {
-            #[cfg(feature = "std")]
-            let index = self.storage.next_disk_index.lock().unwrap();
-            #[cfg(not(feature = "std"))]
-            let index = self.storage.next_disk_index.lock();
+            let index = self.storage.next_disk_index.load();
             for &id in index.keys() {
                 new_bloom.insert(&id);
                 count += 1;
@@ -192,24 +180,20 @@ impl<const N: usize> Partition<N> {
     #[doc = " storage compaction every 300 seconds."]
     pub fn run(mut self) {
         #[cfg(feature = "std")]
-        let shutdown_flag = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         #[cfg(feature = "std")]
         let compaction_thread = {
-            let shutdown_flag_clone = shutdown_flag.clone();
             let storage_clone = Arc::downgrade(&self.storage);
             std::thread::spawn(move || {
-                let (lock, cvar) = &*shutdown_flag_clone;
                 loop {
-                    let mut shutdown = lock.lock().unwrap();
-                    let interval = crate::covopt_param!("COMPACTION_INTERVAL", 594, 60..3600);
-                    let result = cvar
-                        .wait_timeout(shutdown, std::time::Duration::from_secs(interval))
-                        .unwrap();
-                    shutdown = result.0;
-                    if *shutdown || storage_clone.strong_count() == 0 {
+                    let interval = 300;
+                    if shutdown_rx
+                        .recv_timeout(std::time::Duration::from_secs(interval))
+                        .is_ok()
+                        || storage_clone.strong_count() == 0
+                    {
                         break;
                     }
-                    drop(shutdown);
                     if let Some(s) = storage_clone.upgrade() {
                         let _ = s.compact();
                     } else {
@@ -227,7 +211,7 @@ impl<const N: usize> Partition<N> {
             };
             let mut commands = vec![cmd];
             let mut shutdown_received = false;
-            let batch_size = crate::covopt_param!("GROUP_COMMIT_BATCH", 4218, 100..10000);
+            let batch_size = 1000;
             let mut batch_backoff = crate::io::platform::Backoff::new();
             for _ in 0..batch_size {
                 if let Ok(next) = self.writer_rx.try_recv() {
@@ -263,9 +247,7 @@ impl<const N: usize> Partition<N> {
         }
         #[cfg(feature = "std")]
         {
-            let (lock, cvar) = &*shutdown_flag;
-            *lock.lock().unwrap() = true;
-            cvar.notify_one();
+            let _ = shutdown_tx.send(());
             let _ = compaction_thread.join();
         }
     }
@@ -287,9 +269,9 @@ impl<const N: usize> Partition<N> {
                             &mut next_pointers,
                             &mut cache,
                             entity_id,
-                            attributes,
+                            *attributes,
                             attributes_int,
-                            attributes_blob,
+                            *attributes_blob,
                         );
                     }
                     WriteCommand::BatchInsert(batch) => {
@@ -383,17 +365,17 @@ impl<const N: usize> Partition<N> {
     ) {
         let mut new_indices = AHashMap::default();
         self.update_bloom(entity_id);
-        for (name, val) in attributes.clone() {
-            let idx = self.insert_into_cached_str(cache, &name, val);
-            new_indices.insert(name.to_string(), idx);
+        for (name, val) in attributes.inner().iter() {
+            let idx = self.insert_into_cached_str(cache, name, val.clone());
+            new_indices.insert(name.clone(), idx);
         }
-        for (name, val) in attributes_int.clone() {
-            let idx = self.insert_into_cached_int(cache, &name, val);
-            new_indices.insert(name.to_string(), idx);
+        for (name, val) in attributes_int.inner().iter() {
+            let idx = self.insert_into_cached_int(cache, name, *val);
+            new_indices.insert(name.clone(), idx);
         }
-        for (name, val) in attributes_blob.clone() {
-            let idx = self.insert_into_cached_blob(cache, &name, val);
-            new_indices.insert(name.to_string(), idx);
+        for (name, val) in attributes_blob.inner().iter() {
+            let idx = self.insert_into_cached_blob(cache, name, val.clone());
+            new_indices.insert(name.clone(), idx);
         }
         let ptr = MultiVectorPointer {
             entity_id,
@@ -405,6 +387,7 @@ impl<const N: usize> Partition<N> {
             attributes,
             attributes_int,
             attributes_blob,
+            metadata: ontology::EntityMetadata::new(ontology::ResourceUri::new("cddb", "entity", &alloc::format!("/{}", entity_id)), 0),
         };
         let _ = self.storage.write_entity(&entity_data);
     }
@@ -443,8 +426,7 @@ impl<const N: usize> Partition<N> {
     }
     #[doc = " Appends a single [`WriteCommand`] to the WAL (kept for direct-call use-cases;"]
     #[doc = " the hot path uses [`WalProvider::append_batch`] instead)."]
-    #[allow(dead_code)]
-    fn log_wal(&mut self, cmd: &WriteCommand) {
+    pub fn log_wal(&mut self, cmd: &WriteCommand) {
         let _ = self.wal.append(cmd);
     }
     #[doc = " Replays all WAL entries on startup to restore the in-memory columnar state after"]
@@ -606,7 +588,7 @@ impl<const N: usize> Partition<N> {
 mod tests {
     use super::*;
     use crate::core::rcu::new_atomic_ptr;
-    use crate::engine::partition::WorkerNode;
+    use crate::core::qsbr::WorkerNode;
     use crate::io::wal::NoopWal;
     use no_std_tool::collections::SimpleBloom;
     #[test]
@@ -624,18 +606,18 @@ mod tests {
         #[cfg(not(feature = "dualcache-ff"))]
         let hot_index = Arc::new(DualCacheFF::new());
         let rx = no_std_tool::collections::BoundedQueue::new_arc();
-        let mut partition = Partition::new(
-            alloc::boxed::Box::new(crate::io::platform::StdMessageQueue { rx }),
-            columns.clone(),
+        let mut partition = Partition::new(PartitionConfig {
+            writer_rx: alloc::boxed::Box::new(crate::io::platform::StdMessageQueue { rx }),
+            columns: columns.clone(),
             wal,
             workers,
-            "test_part".to_string(),
-            Arc::new(crate::io::platform::StdFileSystem),
+            storage_path: "test_part".to_string(),
+            fs: Arc::new(crate::io::platform::StdFileSystem),
             shared_pointers,
             bloom_filter,
             hot_index,
-            1,
-        );
+            partition_id: 1,
+        });
         let cmd = WriteCommand::Delete { entity_id: 10 };
         partition.log_wal(&cmd);
         partition.apply_command(PartitionCommand::Write(WriteCommand::Delete {
@@ -667,6 +649,7 @@ mod tests {
             attributes: attrs_str,
             attributes_int: attrs_int,
             attributes_blob: attrs_blob,
+            metadata: ontology::EntityMetadata::new(ontology::ResourceUri::new("cddb", "entity", "/30"), 0),
         };
         let mut cache = BatchMutCache::<262144>::new();
         partition.process_promote(&mut ptr_map, &mut cache, entity_data);
