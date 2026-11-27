@@ -1,23 +1,20 @@
-//! Zero-unsafe `DualCacheFF` cold-tier accelerator storing `Arc<EntityData>` for zero-copy promotion.
+//! Zero-unsafe single-copy `DualCacheFF` cold-tier accelerator storing `Arc<EntityData>`.
 
 use alloc::sync::Arc;
-use dualcache_ff::{CacheStatsSnapshot, DefaultExponentialPolicy, DualCacheFF, TlsHandle};
+use dualcache_ff::{CacheStatsSnapshot, DualCacheFF, TlsHandle};
 
 use crate::core::commands::EntityData;
 
-pub const COLD_T0_CAP: usize = if cfg!(miri) { 16 } else { 4096 };
-pub const COLD_T1_CAP: usize = if cfg!(miri) { 32 } else { 8192 };
-pub const COLD_T2_CAP: usize = if cfg!(miri) { 64 } else { 32768 };
+pub const COLD_SETS: usize = if cfg!(miri) { 16 } else { 8192 };
+pub const COLD_WAYS: usize = 4;
 pub const COLD_TLS_CAP: usize = if cfg!(miri) { 16 } else { 256 };
 pub const COLD_TOTAL_CAP: usize = if cfg!(miri) { 256 } else { 65536 };
 
 pub type ColdCacheInner<const MAX_THREADS: usize> = DualCacheFF<
     (u32, usize),
     Arc<EntityData>,
-    DefaultExponentialPolicy,
-    COLD_T0_CAP,
-    COLD_T1_CAP,
-    COLD_T2_CAP,
+    COLD_SETS,
+    COLD_WAYS,
     COLD_TLS_CAP,
     COLD_TOTAL_CAP,
     MAX_THREADS,
@@ -32,7 +29,7 @@ pub struct CacheConfig {
     pub daemon_mode: bool,
 }
 
-/// Thread-safe multi-tier cache wrapper promoting cold disk-resident entities into RAM with `Arc` zero-copy.
+/// Thread-safe single-copy cache wrapper promoting cold disk-resident entities into RAM with `Arc` zero-copy.
 pub struct ColdCache<const MAX_THREADS: usize = 64> {
     inner: ColdCacheInner<MAX_THREADS>,
 }
