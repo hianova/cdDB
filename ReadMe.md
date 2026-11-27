@@ -21,11 +21,12 @@
 
 | Benchmark | Baseline | `cdDB` v3 (`#![forbid(unsafe_code)]`) | Notes |
 |---|---:|---:|---|
-| **DOD Columnar Scan (4M `u32`, 2 passes)** | Scalar `5.585 ms` | **NEON `1.872 ms` (`17.09 GB/s`)** | **2.98x** speedup (`filter_gt`: `8.928 ms`) |
-| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `66.09 M QPS` | **`61.99 M QPS`** | 0.94x |
-| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `15.64 M QPS` | **`165.38 M QPS`** | **10.57x** faster (scales linearly) |
-| **Embedded WAL Throughput** | `Sync` `252 ops/s` | **`AsyncGroupCommit` `20,725 ops/s`** | **82.4x** group-commit speedup |
-| **Cold Disk vs `DualCacheFF` Tiering** | `entities.bin` `13,471.8 ns/op` | **Promoted `DualCacheFF` `59.8 ns/op`** | **225.3x** faster hot access |
+| **DOD Columnar Scan (4M `u32`, 2 passes)** | Scalar `5.399 ms` | **NEON `1.817 ms` (`17.61 GB/s`)** | **2.97x** speedup (`filter_gt`: `8.660 ms`) |
+| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `71.87 M QPS` | **`64.20 M QPS`** | 0.89x |
+| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `14.06 M QPS` | **`237.89 M QPS`** | **16.92x** faster (scales linearly) |
+| **Embedded WAL Throughput** | `Sync` `250 ops/s` | **`AsyncGroupCommit` `19,096 ops/s`** | **76.2x** group-commit speedup |
+| **Cold Disk vs `DualCacheFF` Tiering** | `entities.bin` `13,753.0 ns/op` | **Promoted `DualCacheFF` `58.9 ns/op`** | **233.6x** faster hot access |
+| **4-Partition Daemon Ablation (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `31.48 M QPS` / `1.26M ops/s` | **Unified (`4` threads) `33.50 M QPS` / `1.34M ops/s`** | **`+6.4%`** reads & writes, **`0` idle wakeups/sec** |
 
 ## Quick Start
 

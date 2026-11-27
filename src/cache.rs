@@ -25,16 +25,10 @@ pub type ColdCacheInner<const MAX_THREADS: usize> = DualCacheFF<
 pub type ColdCacheHandle<const MAX_THREADS: usize> =
     TlsHandle<(u32, usize), EntityData, COLD_TLS_CAP, MAX_THREADS>;
 
-/// Runtime configuration for [`ColdCache`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Runtime configuration for [`ColdCache`] (daemon disabled by default to avoid redundant threads).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheConfig {
     pub daemon_mode: bool,
-}
-
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self { daemon_mode: true }
-    }
 }
 
 /// Thread-safe multi-tier cache wrapper promoting cold disk-resident entities into RAM.
@@ -99,5 +93,11 @@ impl<const MAX_THREADS: usize> ColdCache<MAX_THREADS> {
 
     pub fn reclaim(&self) -> usize {
         self.inner.reclaim()
+    }
+
+    /// Cooperative non-blocking reclamation step driven by a partition worker thread (0 extra threads).
+    #[inline]
+    pub fn reclaim_step(&self, budget: usize) -> usize {
+        self.inner.reclaim_step(budget)
     }
 }

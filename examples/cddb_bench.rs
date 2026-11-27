@@ -228,9 +228,128 @@ fn bench_cold_vs_dualcache_and_wal() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+fn bench_daemon_cluster_ablation() {
+    const PARTITIONS: usize = 4;
+    const WRITES_PER_WRITER: usize = 4_000;
+    const READS_PER_READER: usize = 100_000;
+
+    let tmp_base = std::env::temp_dir().join(format!("cddb_daemon_ablation_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+
+    for (label, daemon_mode) in [
+        ("Unified (daemon_mode=false)", false),
+        ("Dual-Daemon (daemon_mode=true)", true),
+    ] {
+        let dir = tmp_base.join(if daemon_mode { "dual" } else { "unified" });
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mut db = CdDBDispatcher::<1024, 64>::new_std(&dir_str, CacheConfig { daemon_mode });
+        let mut writers = Vec::with_capacity(PARTITIONS);
+        let mut part_names = Vec::with_capacity(PARTITIONS);
+        for p in 0..PARTITIONS {
+            let pname = format!("p{p}");
+            let tx = db
+                .register_partition_with_wal(&pname, WalMode::AsyncGroupCommit(Duration::from_millis(2)))
+                .unwrap();
+            // Seed baseline hot entities + evict some cold into disk for DualCacheFF exercise.
+            for k in 0..128 {
+                tx.send(WriteCommand::Insert(entity_with_int(k, "val", k as u32)))
+                    .unwrap();
+            }
+            tx.flush().unwrap();
+            for k in 0..64 {
+                let _ = db.evict_cold(&pname, k);
+            }
+            writers.push(tx);
+            part_names.push(pname);
+        }
+
+        let bg_threads = db.background_thread_count();
+        let barrier = Arc::new(Barrier::new(PARTITIONS * 2));
+        let start = Instant::now();
+        let mut flush_lats = Vec::with_capacity(PARTITIONS * 32);
+
+        thread::scope(|s| {
+            let mut w_handles = Vec::with_capacity(PARTITIONS);
+            for (p, tx) in writers.iter().enumerate() {
+                let b = Arc::clone(&barrier);
+                w_handles.push(s.spawn(move || {
+                    let mut lats = Vec::with_capacity(64);
+                    b.wait();
+                    for i in 0..WRITES_PER_WRITER {
+                        let eid = 200 + (p * WRITES_PER_WRITER) + i;
+                        tx.send(WriteCommand::Insert(entity_with_int(eid, "val", i as u32)))
+                            .unwrap();
+                        if (i & 255) == 255 {
+                            let tf = Instant::now();
+                            tx.flush().unwrap();
+                            lats.push(tf.elapsed().as_micros() as u64);
+                        }
+                    }
+                    tx.flush().unwrap();
+                    lats
+                }));
+            }
+            for pname in &part_names {
+                let db_ref = &db;
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let ch = db_ref.cold_cache().register_thread();
+                    let mut rng = 0xCAFE_BABE_1234_5678u64;
+                    b.wait();
+                    for op in 0..READS_PER_READER {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        if (op & 3) == 0 {
+                            // Exercise cold-tier DualCacheFF promotion path
+                            let cold_eid = (rng as usize) & 63;
+                            black_box(db_ref.get_entity_tiered(pname, cold_eid, &ch));
+                        } else {
+                            // Wait-free in-memory RCU lookup
+                            let hot_eid = 64 + ((rng as usize) & 63);
+                            db_ref.execute_batch(
+                                pname,
+                                &[QueryNode::Get {
+                                    entity_id: hot_eid,
+                                    attr: "val",
+                                }],
+                                |r| {
+                                    black_box(r);
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            for wh in w_handles {
+                flush_lats.extend(wh.join().unwrap());
+            }
+        });
+
+        let elapsed = start.elapsed().as_secs_f64();
+        let write_ops_s = (PARTITIONS * WRITES_PER_WRITER) as f64 / elapsed;
+        let read_mqps = (PARTITIONS * READS_PER_READER) as f64 / elapsed / 1e6;
+        flush_lats.sort_unstable();
+        let p50_us = flush_lats.get(flush_lats.len() / 2).copied().unwrap_or(0);
+        let p99_us = flush_lats
+            .get(((flush_lats.len() as f64 * 0.99) as usize).min(flush_lats.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0);
+
+        let metrics = db.metrics();
+        println!(
+            "[Bench 5] {label}: bg_threads={bg_threads} | reads={read_mqps:6.2} M QPS | writes={write_ops_s:8.0} ops/s | flush P50={p50_us}us P99={p99_us}us | cache_hits={}",
+            metrics.cache_hits
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
 fn main() {
     println!("=== cdDB v3 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
     bench_neon_columnar();
     bench_rcu_batch_queries();
     bench_cold_vs_dualcache_and_wal();
+    bench_daemon_cluster_ablation();
 }

@@ -223,6 +223,24 @@ mod std_wal_impl {
             })
         }
 
+        /// Opens a direct buffered WAL without spawning a background thread, allowing an outer
+        /// partition worker to own group-commit `sync()` timing cleanly.
+        pub fn new_buffered(path: String, fs: Arc<dyn FileSystem>) -> Result<Self, String> {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| alloc::format!("StdWal open({path}): {e}"))?;
+            Ok(Self {
+                path,
+                fs,
+                writer: Arc::new(Mutex::new(BufWriter::with_capacity(64 * 1024, file))),
+                strict_sync: false,
+                async_tx: None,
+                flusher: None,
+            })
+        }
+
         fn notify_done(sig: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
             if let Ok(mut done) = sig.0.lock() {
                 *done = true;

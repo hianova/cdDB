@@ -1,5 +1,6 @@
-//! Postgres-style multi-partition concurrent database dispatcher with group-commit queues,
-//! wait-free batch queries under a single QSBR pin, `DualCacheFF` tiering, and strict RAII join.
+//! Postgres-style multi-partition concurrent database dispatcher with unified event-driven
+//! (`thread::park`/`unpark`) worker-per-partition threads, group-commit WAL batching,
+//! cooperative `DualCacheFF` reclamation, wait-free batch queries, and strict RAII join.
 
 use alloc::format;
 use alloc::string::String;
@@ -8,7 +9,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use no_std_tool::collections::BoundedQueue;
 use no_std_tool::sync::Backoff;
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 #[cfg(feature = "dualcache-ff")]
 use crate::cache::{CacheConfig, ColdCache, ColdCacheHandle};
@@ -38,6 +40,7 @@ pub struct DbMetrics {
     pub partitions: Vec<PartitionMetrics>,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    pub background_threads: usize,
 }
 
 const PARTITION_QUEUE_CAP: usize = if cfg!(miri) { 64 } else { 4096 };
@@ -48,13 +51,15 @@ struct PartitionRuntime<const BLOOM_WORDS: usize, const MAX_THREADS: usize> {
     table: Arc<TableEngine<BLOOM_WORDS, MAX_THREADS>>,
     storage: Arc<Storage<MAX_THREADS>>,
     queue: Arc<BoundedQueue<PartitionCommand, PARTITION_QUEUE_CAP>>,
+    worker_thread: Thread,
     thread: Option<JoinHandle<()>>,
 }
 
-/// Non-blocking group-commit handle for submitting writes to a specific partition.
+/// Non-blocking group-commit handle waking the owning partition thread via event `unpark`.
 #[derive(Clone)]
 pub struct PartitionWriter {
     queue: Arc<BoundedQueue<PartitionCommand, PARTITION_QUEUE_CAP>>,
+    worker_thread: Thread,
 }
 
 impl PartitionWriter {
@@ -62,15 +67,18 @@ impl PartitionWriter {
         let mut backoff = Backoff::new();
         for spin in 0..10_000 {
             match self.queue.push(cmd) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.worker_thread.unpark();
+                    return Ok(());
+                }
                 Err(returned) => {
                     cmd = returned;
                     if cfg!(miri) {
-                        std::thread::yield_now();
+                        thread::yield_now();
                     } else {
                         backoff.snooze();
                         if spin > 64 {
-                            std::thread::yield_now();
+                            thread::yield_now();
                         }
                     }
                 }
@@ -96,13 +104,13 @@ impl PartitionWriter {
             if !cfg!(miri) {
                 backoff.snooze();
             }
-            std::thread::yield_now();
+            thread::yield_now();
         }
         Ok(())
     }
 }
 
-/// Multi-partition concurrent database engine (`Postgres`-style worker-per-partition routing).
+/// Multi-partition concurrent database engine (`Postgres`-style unified worker-per-partition routing).
 pub struct CdDBDispatcher<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize = 64> {
     base_path: String,
     fs: Arc<dyn FileSystem>,
@@ -110,6 +118,8 @@ pub struct CdDBDispatcher<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: us
     next_partition_id: u32,
     #[cfg(feature = "dualcache-ff")]
     cold_cache: Arc<ColdCache<MAX_THREADS>>,
+    #[cfg(feature = "dualcache-ff")]
+    cache_daemon_enabled: bool,
 }
 
 impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
@@ -140,6 +150,8 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             next_partition_id: 1,
             #[cfg(feature = "dualcache-ff")]
             cold_cache: Arc::new(ColdCache::new(cache_config)),
+            #[cfg(feature = "dualcache-ff")]
+            cache_daemon_enabled: cache_config.daemon_mode,
         }
     }
 
@@ -148,12 +160,22 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         &self.cold_cache
     }
 
-    /// Registers a named partition with [`WalMode::Sync`] durability and spawns its worker thread.
+    /// Exact count of active background OS threads owned by this dispatcher (`P` partitions + optional cache daemon).
+    pub fn background_thread_count(&self) -> usize {
+        #[cfg(feature = "dualcache-ff")]
+        let cache_threads = usize::from(self.cache_daemon_enabled);
+        #[cfg(not(feature = "dualcache-ff"))]
+        let cache_threads = 0usize;
+        self.partitions.len() + cache_threads
+    }
+
+    /// Registers a named partition with [`WalMode::Sync`] durability and spawns its unified worker thread.
     pub fn register_partition(&mut self, name: &str) -> Result<PartitionWriter, String> {
         self.register_partition_with_wal(name, WalMode::Sync)
     }
 
-    /// Registers a named partition with explicit [`WalMode`] and spawns its dedicated worker thread.
+    /// Registers a named partition with explicit [`WalMode`]. Both WAL group-commit batching and
+    /// `DualCacheFF` cooperative reclamation run on the single partition worker thread (`0` extra WAL/cache threads).
     pub fn register_partition_with_wal(
         &mut self,
         name: &str,
@@ -162,17 +184,26 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         if let Some(existing) = self.partitions.get(name) {
             return Ok(PartitionWriter {
                 queue: Arc::clone(&existing.queue),
+                worker_thread: existing.worker_thread.clone(),
             });
         }
 
         let part_dir = format!("{}/{}", self.base_path.trim_end_matches('/'), name);
         self.fs.create_dir_all(&part_dir)?;
         let wal_path = format!("{part_dir}/wal.log");
-        let wal: Arc<dyn WalProvider> = match wal_mode {
-            WalMode::Noop => Arc::new(NoopWal),
-            _ if self.fs.is_std() => Arc::new(StdWal::new(wal_path, self.fs.clone(), wal_mode)?),
-            _ => Arc::new(MemoryWal::new(wal_path, self.fs.clone())),
-        };
+        let (wal, group_interval): (Arc<dyn WalProvider>, Option<core::time::Duration>) =
+            match wal_mode {
+                WalMode::Noop => (Arc::new(NoopWal), None),
+                WalMode::AsyncGroupCommit(interval) if self.fs.is_std() => (
+                    Arc::new(StdWal::new_buffered(wal_path, self.fs.clone())?),
+                    Some(interval),
+                ),
+                WalMode::Sync if self.fs.is_std() => (
+                    Arc::new(StdWal::new(wal_path, self.fs.clone(), WalMode::Sync)?),
+                    None,
+                ),
+                _ => (Arc::new(MemoryWal::new(wal_path, self.fs.clone())), None),
+            };
 
         let storage = Arc::new(Storage::open(part_dir, self.fs.clone())?);
         let table = Arc::new(TableEngine::new());
@@ -186,10 +217,15 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         let q_bg = Arc::clone(&queue);
         let table_bg = Arc::clone(&table);
         let storage_bg = Arc::clone(&storage);
+        #[cfg(feature = "dualcache-ff")]
+        let cache_bg = Arc::clone(&self.cold_cache);
+        #[cfg(feature = "dualcache-ff")]
+        let cooperative_cache = !self.cache_daemon_enabled;
 
-        let jh = std::thread::spawn(move || {
+        let jh = thread::spawn(move || {
             let mut batch_cmds: Vec<WriteCommand> = Vec::with_capacity(256);
-            let mut backoff = Backoff::new();
+            let mut dirty_wal = false;
+            let mut last_sync = Instant::now();
 
             loop {
                 let mut saw_shutdown = false;
@@ -198,10 +234,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
 
                 while batch_cmds.len() < 1024 {
                     match q_bg.pop() {
-                        Some(PartitionCommand::Write(w)) => {
-                            batch_cmds.push(w);
-                            backoff = Backoff::new();
-                        }
+                        Some(PartitionCommand::Write(w)) => batch_cmds.push(w),
                         Some(PartitionCommand::Compact) => saw_compact = true,
                         Some(PartitionCommand::Flush(Some(sig))) => flush_signals.push(sig),
                         Some(PartitionCommand::Flush(None)) => {}
@@ -213,6 +246,8 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                     }
                 }
 
+                let had_work = !batch_cmds.is_empty() || saw_compact || !flush_signals.is_empty();
+
                 if !batch_cmds.is_empty() {
                     let refs: Vec<&WriteCommand> = batch_cmds.iter().collect();
                     let _ = wal.append_batch(&refs);
@@ -220,16 +255,33 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                     let _ = storage_bg.append_ops(&upserts, &deletes);
                     let _ = table_bg.apply_batch(&batch_cmds);
                     batch_cmds.clear();
+                    if let Some(interval) = group_interval {
+                        if last_sync.elapsed() >= interval {
+                            let _ = wal.sync();
+                            dirty_wal = false;
+                            last_sync = Instant::now();
+                        } else {
+                            dirty_wal = true;
+                        }
+                    }
+                    #[cfg(feature = "dualcache-ff")]
+                    if cooperative_cache {
+                        let _ = cache_bg.reclaim_step(256);
+                    }
                 }
 
                 if saw_compact {
                     let _ = wal.sync();
+                    dirty_wal = false;
+                    last_sync = Instant::now();
                     let _ = storage_bg.compact();
                     let _ = wal.truncate();
                 }
 
-                if !flush_signals.is_empty() {
+                if !flush_signals.is_empty() || (saw_shutdown && dirty_wal) {
                     let _ = wal.sync();
+                    dirty_wal = false;
+                    last_sync = Instant::now();
                     for sig in flush_signals {
                         sig.store(true, Ordering::Release);
                     }
@@ -239,19 +291,31 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                     break;
                 }
 
-                if cfg!(miri) {
-                    std::thread::yield_now();
-                } else {
-                    backoff.snooze();
-                    if backoff.is_completed() {
-                        std::thread::sleep(core::time::Duration::from_micros(50));
+                if had_work {
+                    continue;
+                }
+
+                if dirty_wal && let Some(interval) = group_interval {
+                    let elapsed = last_sync.elapsed();
+                    if elapsed >= interval {
+                        let _ = wal.sync();
+                        dirty_wal = false;
+                        last_sync = Instant::now();
+                    } else if cfg!(miri) {
+                        thread::yield_now();
+                    } else {
+                        thread::park_timeout(interval - elapsed);
                     }
+                } else {
+                    thread::park();
                 }
             }
         });
+        let worker_thread = jh.thread().clone();
 
         let writer = PartitionWriter {
             queue: Arc::clone(&queue),
+            worker_thread: worker_thread.clone(),
         };
         self.partitions.insert(
             String::from(name),
@@ -261,6 +325,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                 table,
                 storage,
                 queue,
+                worker_thread,
                 thread: Some(jh),
             },
         );
@@ -284,7 +349,10 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     }
 
     /// Returns a shared handle to a partition's [`TableEngine`] for zero-overhead multi-thread reader loops.
-    pub fn partition_table(&self, partition: &str) -> Option<Arc<TableEngine<BLOOM_WORDS, MAX_THREADS>>> {
+    pub fn partition_table(
+        &self,
+        partition: &str,
+    ) -> Option<Arc<TableEngine<BLOOM_WORDS, MAX_THREADS>>> {
         self.partitions.get(partition).map(|rt| Arc::clone(&rt.table))
     }
 
@@ -317,7 +385,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         Some(disk)
     }
 
-    /// Returns per-partition entity counts and `DualCacheFF` cache metrics.
+    /// Returns per-partition entity counts, active background threads, and `DualCacheFF` metrics.
     pub fn metrics(&self) -> DbMetrics {
         let partitions = self
             .partitions
@@ -342,6 +410,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             partitions,
             cache_hits,
             cache_misses,
+            background_threads: self.background_thread_count(),
         }
     }
 }
@@ -353,9 +422,14 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize> Drop
         for rt in self.partitions.values_mut() {
             let mut backoff = Backoff::new();
             while rt.queue.push(PartitionCommand::Shutdown).is_err() {
-                backoff.snooze();
-                std::thread::yield_now();
+                if cfg!(miri) {
+                    thread::yield_now();
+                } else {
+                    backoff.snooze();
+                    thread::yield_now();
+                }
             }
+            rt.worker_thread.unpark();
         }
         for rt in self.partitions.values_mut() {
             if let Some(jh) = rt.thread.take() {
