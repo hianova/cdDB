@@ -304,3 +304,22 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
         self.write_state.lock().map(|g| g.len()).unwrap_or(0)
     }
 }
+
+/// Replays committed records from `storage` followed by uncompacted frames in `wal` into `table`.
+pub fn recover_into_table<const B: usize, const M: usize>(
+    storage: &Storage<M>,
+    wal: &dyn crate::io::wal::WalProvider,
+    table: &crate::core::column::TableEngine<B, M>,
+) -> Result<(), String> {
+    let persisted = storage.load_all_live()?;
+    if !persisted.is_empty() {
+        table
+            .apply_batch(&[WriteCommand::BatchInsert(persisted)])
+            .map_err(String::from)?;
+    }
+    let wal_cmds = wal.replay()?;
+    if !wal_cmds.is_empty() {
+        table.apply_batch(&wal_cmds).map_err(String::from)?;
+    }
+    Ok(())
+}

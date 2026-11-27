@@ -23,7 +23,9 @@ pub use cache::{CacheConfig, ColdCache, ColdCacheHandle};
 pub use engine::dispatcher::CacheConfig;
 
 pub use crate::core::codec::{crc32_ieee, decode_frames, encode_frame};
-pub use crate::core::column::{AggregateOp, AggregateOutput, ColumnArray, ColumnData, TableEngine, TableSnapshot};
+pub use crate::core::column::{
+    AggregateOp, AggregateOutput, ColumnArray, ColumnData, TableEngine, TableSnapshot,
+};
 pub use crate::core::commands::{
     AHashMap, Attributes, ColumnValue, EntityData, PartitionCommand, WriteCommand, new_ahash_map,
     new_ahash_map_with_capacity,
@@ -32,14 +34,10 @@ pub use crate::core::query::{QueryNode, QueryResult, QuerySession};
 #[cfg(feature = "std")]
 pub use crate::engine::dispatcher::{CdDBDispatcher, DbMetrics, PartitionMetrics, PartitionWriter};
 pub use crate::engine::embedded::{EmbeddedDb, entity_with_int};
-#[cfg(feature = "std")]
-pub use crate::engine::simple_kv::SimpleKvStore;
 pub use crate::io::platform::{FileSystem, MemoryFs};
 #[cfg(feature = "std")]
 pub use crate::io::platform::StdFs;
 pub use crate::io::storage::Storage;
 #[cfg(feature = "std")]
 pub use crate::io::wal::StdWal;
-pub use crate::io::wal::{
-    DurabilityMode, FlushConfig, FlushConfigBuilder, MemoryWal, NoopWal, WalMode, WalProvider,
-};
+pub use crate::io::wal::{MemoryWal, NoopWal, WalMode, WalProvider};

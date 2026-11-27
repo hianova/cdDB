@@ -9,74 +9,6 @@ use crate::core::codec::{decode_frames, encode_frame};
 use crate::core::commands::WriteCommand;
 use crate::io::platform::FileSystem;
 
-/// Durability vs throughput trade-off policy.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DurabilityMode {
-    Relaxed(Duration),
-    Strict,
-}
-
-/// Group-commit flush tuning for async WAL writers.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct FlushConfig {
-    pub batch_size_bytes: usize,
-    pub ttl_micros: u64,
-    pub expert_mode: bool,
-}
-
-/// Safe builder enforcing minimum physical SSD flush windows unless explicitly unlocked.
-#[derive(Copy, Clone, Debug)]
-pub struct FlushConfigBuilder {
-    batch_size_bytes: usize,
-    ttl_micros: u64,
-    expert_mode: bool,
-}
-
-impl Default for FlushConfigBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FlushConfigBuilder {
-    pub fn new() -> Self {
-        Self {
-            batch_size_bytes: 65_536,
-            ttl_micros: 10_000,
-            expert_mode: false,
-        }
-    }
-
-    pub fn with_batch_size(mut self, size: usize) -> Self {
-        self.batch_size_bytes = size.max(1);
-        self
-    }
-
-    pub fn with_ttl_micros(mut self, micros: u64) -> Self {
-        self.ttl_micros = micros;
-        self
-    }
-
-    pub fn unlock_expert_danger_zone(mut self) -> Self {
-        self.expert_mode = true;
-        self
-    }
-
-    pub fn build(self) -> FlushConfig {
-        if self.ttl_micros < 1000 && !self.expert_mode {
-            panic!(
-                "FlushConfig TTL {}us is below 1000us SSD write-amplification guard; call unlock_expert_danger_zone() to override",
-                self.ttl_micros
-            );
-        }
-        FlushConfig {
-            batch_size_bytes: self.batch_size_bytes,
-            ttl_micros: self.ttl_micros,
-            expert_mode: self.expert_mode,
-        }
-    }
-}
-
 /// Write-Ahead Log execution mode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum WalMode {
@@ -84,10 +16,6 @@ pub enum WalMode {
     #[default]
     Sync,
     AsyncGroupCommit(Duration),
-    Custom {
-        durability: DurabilityMode,
-        flush: FlushConfig,
-    },
 }
 
 /// Common WAL interface implemented identically across `no_std` and `std` providers.
@@ -217,16 +145,7 @@ mod std_wal_impl {
 
             let async_interval = match mode {
                 WalMode::AsyncGroupCommit(d) => Some(d),
-                WalMode::Custom {
-                    durability: DurabilityMode::Relaxed(_),
-                    flush,
-                } => Some(Duration::from_micros(flush.ttl_micros)),
-                WalMode::Sync
-                | WalMode::Noop
-                | WalMode::Custom {
-                    durability: DurabilityMode::Strict,
-                    ..
-                } => None,
+                WalMode::Sync | WalMode::Noop => None,
             };
 
             let (async_tx, flusher) = if let Some(interval) = async_interval {

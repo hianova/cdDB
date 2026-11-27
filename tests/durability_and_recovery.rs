@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "std")]
 
-use cd_db::{EmbeddedDb, SimpleKvStore, WalMode, entity_with_int};
+use cd_db::{EmbeddedDb, WalMode, entity_with_int};
 use core::time::Duration;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,23 +92,4 @@ fn std_wal_async_group_commit_and_shutdown() {
     let recovered = EmbeddedDb::<256, 16>::open(&path, WalMode::Sync).unwrap();
     assert_eq!(recovered.table().live_entities(), 50);
     assert_eq!(recovered.get_int(42, "hits"), Some(42));
-}
-
-#[test]
-fn std_simple_kv_store_roundtrip() {
-    let dir = TempDirGuard::new("kv");
-    let path = dir.str_path();
-
-    {
-        let kv = SimpleKvStore::open(&path).unwrap();
-        kv.put(1, b"alpha".to_vec()).unwrap();
-        kv.put(2, b"beta".to_vec()).unwrap();
-        kv.delete(1).unwrap();
-        assert_eq!(kv.get(1), None);
-        assert_eq!(kv.get(2).as_deref(), Some(b"beta".as_slice()));
-    }
-
-    let reopened = SimpleKvStore::open(&path).unwrap();
-    assert_eq!(reopened.get(1), None);
-    assert_eq!(reopened.get(2).as_deref(), Some(b"beta".as_slice()));
 }

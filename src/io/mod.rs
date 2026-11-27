@@ -5,9 +5,7 @@ pub mod wal;
 pub use platform::{FileSystem, MemoryFs};
 #[cfg(feature = "std")]
 pub use platform::StdFs;
-pub use storage::Storage;
-pub use wal::{
-    DurabilityMode, FlushConfig, FlushConfigBuilder, MemoryWal, NoopWal, WalMode, WalProvider,
-};
+pub use storage::{Storage, recover_into_table};
 #[cfg(feature = "std")]
 pub use wal::StdWal;
+pub use wal::{MemoryWal, NoopWal, WalMode, WalProvider};

@@ -22,7 +22,7 @@ use crate::core::column::TableEngine;
 use crate::core::commands::{AHashMap, EntityData, PartitionCommand, WriteCommand, new_ahash_map};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
 use crate::io::platform::{FileSystem, MemoryFs, StdFs};
-use crate::io::storage::{Storage, collect_storage_ops};
+use crate::io::storage::{Storage, collect_storage_ops, recover_into_table};
 use crate::io::wal::{MemoryWal, NoopWal, StdWal, WalMode, WalProvider};
 
 #[derive(Clone, Debug)]
@@ -176,17 +176,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
 
         let storage = Arc::new(Storage::open(part_dir, self.fs.clone())?);
         let table = Arc::new(TableEngine::new());
-
-        let persisted = storage.load_all_live()?;
-        if !persisted.is_empty() {
-            table
-                .apply_batch(&[WriteCommand::BatchInsert(persisted)])
-                .map_err(String::from)?;
-        }
-        let replayed = wal.replay()?;
-        if !replayed.is_empty() {
-            table.apply_batch(&replayed).map_err(String::from)?;
-        }
+        recover_into_table(&storage, &*wal, &table)?;
 
         let partition_id = self.next_partition_id;
         self.next_partition_id += 1;

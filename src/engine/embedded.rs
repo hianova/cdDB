@@ -14,7 +14,7 @@ use crate::core::column::TableEngine;
 use crate::core::commands::{Attributes, ColumnValue, EntityData, WriteCommand, AHashMap};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
 use crate::io::platform::FileSystem;
-use crate::io::storage::{Storage, collect_storage_ops};
+use crate::io::storage::{Storage, collect_storage_ops, recover_into_table};
 use crate::io::wal::{MemoryWal, NoopWal, WalProvider};
 #[cfg(feature = "std")]
 use crate::io::wal::{StdWal, WalMode};
@@ -76,20 +76,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     ) -> Result<Self, String> {
         let storage = Storage::open(String::from(dir_path), fs)?;
         let table = TableEngine::new();
-
-        // 1. Restore committed entities from `entities.bin`.
-        let persisted = storage.load_all_live()?;
-        if !persisted.is_empty() {
-            table
-                .apply_batch(&[WriteCommand::BatchInsert(persisted)])
-                .map_err(String::from)?;
-        }
-
-        // 2. Replay WAL records to recover any writes not yet compacted/flushed to storage.
-        let wal_cmds = wal.replay()?;
-        if !wal_cmds.is_empty() {
-            table.apply_batch(&wal_cmds).map_err(String::from)?;
-        }
+        recover_into_table(&storage, &*wal, &table)?;
 
         #[cfg(not(feature = "dualcache-ff"))]
         let _ = partition_id;
