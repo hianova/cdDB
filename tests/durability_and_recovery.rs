@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "std")]
 
-use cd_db::{EmbeddedDb, WalMode, entity_with_int};
+use cd_db::{CacheConfig, CdDBDispatcher, EmbeddedDb, QueryNode, WalMode, WriteCommand, entity_with_int};
 use core::time::Duration;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,4 +92,78 @@ fn std_wal_async_group_commit_and_shutdown() {
     let recovered = EmbeddedDb::<256, 16>::open(&path, WalMode::Sync).unwrap();
     assert_eq!(recovered.table().live_entities(), 50);
     assert_eq!(recovered.get_int(42, "hits"), Some(42));
+}
+
+#[test]
+fn std_dispatcher_async_commit_compact_and_reopen() {
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::task::Wake;
+
+    fn block_on<F: core::future::Future>(fut: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = core::pin::pin!(fut);
+        loop {
+            match pinned.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    let dir = TempDirGuard::new("async_dispatch");
+    let path = dir.str_path();
+
+    {
+        let mut db = CdDBDispatcher::<256, 16>::new_std(&path, CacheConfig::default());
+        let tx = db
+            .register_partition_with_wal("orders", WalMode::AsyncGroupCommit(Duration::from_millis(5)))
+            .unwrap();
+        for id in 1..=25usize {
+            block_on(tx.commit_async(WriteCommand::Insert(entity_with_int(
+                id,
+                "amt",
+                id as u32 * 100,
+            ))))
+            .unwrap();
+        }
+        block_on(tx.commit_async(WriteCommand::Delete { entity_id: 5 })).unwrap();
+        let live = block_on(tx.compact_async()).unwrap();
+        assert_eq!(live, 24);
+    }
+
+    let mut reopened = CdDBDispatcher::<256, 16>::new_std(&path, CacheConfig::default());
+    let _tx = reopened.register_partition("orders").unwrap();
+    let mut amt_5 = Some(0);
+    let mut amt_25 = None;
+    reopened.execute_batch(
+        "orders",
+        &[
+            QueryNode::Get {
+                entity_id: 5,
+                attr: "amt",
+            },
+            QueryNode::Get {
+                entity_id: 25,
+                attr: "amt",
+            },
+        ],
+        |res| match res {
+            cd_db::QueryResult::None => amt_5 = None,
+            cd_db::QueryResult::Int(v) => amt_25 = Some(v),
+            _ => {}
+        },
+    );
+    assert_eq!(amt_5, None);
+    assert_eq!(amt_25, Some(2500));
 }

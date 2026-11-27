@@ -386,6 +386,69 @@ fn bench_paged_1m_cow() {
     );
 }
 
+fn block_on_waker<F: core::future::Future>(fut: F) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = core::pin::pin!(fut);
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+fn bench_zero_dep_async_futures() {
+    const ITERS: usize = 2_000;
+    let tmp = std::env::temp_dir().join(format!("cddb_async_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let dir_str = tmp.to_string_lossy().into_owned();
+
+    let mut db = CdDBDispatcher::<1024, 64>::new_std(&dir_str, CacheConfig::default());
+    let tx = db
+        .register_partition_with_wal("async_p", WalMode::AsyncGroupCommit(Duration::from_millis(2)))
+        .unwrap();
+    // Warm up worker thread before measuring Waker roundtrip.
+    block_on_waker(tx.flush_async()).unwrap();
+
+    let mut lats = Vec::with_capacity(ITERS);
+    let t0 = Instant::now();
+    for i in 0..ITERS {
+        let t_one = Instant::now();
+        block_on_waker(tx.commit_async(WriteCommand::Insert(entity_with_int(
+            i,
+            "seq",
+            i as u32,
+        ))))
+        .unwrap();
+        lats.push(t_one.elapsed().as_micros() as u64);
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    lats.sort_unstable();
+    let p50 = lats[lats.len() / 2];
+    let p99 = lats[((lats.len() as f64 * 0.99) as usize).min(lats.len() - 1)];
+    let ops_s = ITERS as f64 / elapsed;
+    println!(
+        "[Bench 7] Zero-Dep Async Future (commit_async via core::task::Waker): {ops_s:7.0} commits/s | P50={p50}us P99={p99}us (0 tokio deps)"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 fn main() {
     println!("=== cdDB v3 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
     bench_neon_columnar();
@@ -393,4 +456,5 @@ fn main() {
     bench_cold_vs_dualcache_and_wal();
     bench_daemon_cluster_ablation();
     bench_paged_1m_cow();
+    bench_zero_dep_async_futures();
 }

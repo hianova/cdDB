@@ -1,8 +1,10 @@
+pub mod async_signal;
 pub mod codec;
 pub mod column;
 pub mod commands;
 pub mod query;
 
+pub use async_signal::{CompletionFuture, CompletionSignal};
 pub use codec::{FRAME_MAGIC, crc32_ieee, decode_frames, encode_frame};
 pub use column::{
     AggregateOp, AggregateOutput, COLUMN_PAGE_ROWS, ColumnArray, ColumnData, ColumnPage,

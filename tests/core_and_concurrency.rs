@@ -338,3 +338,119 @@ fn wal_crash_recovery_backfills_storage_for_cold_evict() {
     let from_disk = reopened.get_entity(77).unwrap();
     assert_eq!(from_disk.attributes_int.get("hp").copied(), Some(770));
 }
+
+#[cfg(feature = "std")]
+fn block_on<F: core::future::Future>(fut: F) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = core::pin::pin!(fut);
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+fn assert_send_unpin_static<T: Send + Unpin + 'static>(_: &T) {}
+
+#[cfg(feature = "std")]
+#[test]
+fn dispatcher_async_futures_commit_flush_compact_and_shutdown() {
+    let mut db = CdDBDispatcher::<256, 32>::new_memory(
+        "async_mem",
+        CacheConfig { daemon_mode: false },
+    );
+    let tx = db.register_partition("events").unwrap();
+
+    // Verify zero-dep futures satisfy `Send + Unpin + 'static` without tokio/unsafe.
+    let f_flush = tx.flush_async();
+    assert_send_unpin_static(&f_flush);
+    block_on(f_flush).unwrap();
+
+    // Dropping an unawaited future must never leak or stall the partition worker.
+    let _dropped = tx.commit_async(WriteCommand::Insert(entity_with_int(1, "seq", 10)));
+    let f_commit = tx.commit_async(WriteCommand::Insert(entity_with_int(2, "seq", 20)));
+    assert_send_unpin_static(&f_commit);
+    block_on(f_commit).unwrap();
+
+    let n = if cfg!(miri) { 6 } else { 80 };
+    let barrier = Arc::new(Barrier::new(2));
+    thread::scope(|s| {
+        let tx_w = tx.clone();
+        let bar_w = Arc::clone(&barrier);
+        s.spawn(move || {
+            bar_w.wait();
+            for step in 3..=n {
+                block_on(tx_w.commit_async(WriteCommand::Insert(entity_with_int(
+                    step,
+                    "seq",
+                    step as u32 * 10,
+                ))))
+                .unwrap();
+            }
+            let f_cmp = tx_w.compact_async();
+            assert_send_unpin_static(&f_cmp);
+            let live = block_on(f_cmp).unwrap();
+            assert_eq!(live, n);
+        });
+
+        let db_ref = &db;
+        let bar_r = Arc::clone(&barrier);
+        s.spawn(move || {
+            bar_r.wait();
+            for _ in 0..(if cfg!(miri) { 6 } else { 64 }) {
+                let mut got = None;
+                db_ref.execute_batch(
+                    "events",
+                    &[QueryNode::Get {
+                        entity_id: 2,
+                        attr: "seq",
+                    }],
+                    |res| {
+                        if let QueryResult::Int(v) = res {
+                            got = Some(v);
+                        }
+                    },
+                );
+                assert_eq!(got, Some(20));
+            }
+        });
+    });
+
+    // Sync reads stay fast & wait-free for writes committed via futures.
+    let mut seq_n = None;
+    db.execute_batch(
+        "events",
+        &[QueryNode::Get {
+            entity_id: n,
+            attr: "seq",
+        }],
+        |res| {
+            if let QueryResult::Int(v) = res {
+                seq_n = Some(v);
+            }
+        },
+    );
+    assert_eq!(seq_n, Some(n as u32 * 10));
+
+    // Dropping the dispatcher must promptly fail/wake any held PartitionWriter futures.
+    drop(db);
+    assert!(block_on(tx.flush_async()).is_err());
+    assert!(block_on(tx.compact_async()).is_err());
+    assert!(block_on(tx.commit_async(WriteCommand::Delete { entity_id: 1 })).is_err());
+}

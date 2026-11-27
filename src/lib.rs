@@ -22,6 +22,7 @@ pub use cache::{CacheConfig, ColdCache, ColdCacheHandle};
 #[cfg(feature = "std")]
 pub use engine::dispatcher::CacheConfig;
 
+pub use crate::core::async_signal::{CompletionFuture, CompletionSignal};
 pub use crate::core::codec::{crc32_ieee, decode_frames, encode_frame};
 pub use crate::core::column::{
     AggregateOp, AggregateOutput, COLUMN_PAGE_ROWS, ColumnArray, ColumnData, ColumnPage,

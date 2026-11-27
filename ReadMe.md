@@ -9,13 +9,14 @@
 2. **SQLite-style Embedded File Engine (`EmbeddedDb`)**:
    - Synchronous durable `open(path, wal_mode)` with CRC32-verified `wal.log` + `entities.bin` crash recovery (including WAL storage backfill for consistent `evict_cold`), persistent `BufWriter` + lock-free Unix `pread` cold reads, atomic rename compaction, and zero-copy `Arc<EntityData>` `DualCacheFF` v3 cold-to-hot tiering (`daemon_mode = false` default).
 3. **Postgres-style Multi-Partition Engine (`CdDBDispatcher`)**:
-   - Named partitions backed by dedicated writer threads over lock-free `BoundedQueue` channels with group-commit batching, wait-free concurrent batch reads under a single QSBR pin, shared `DualCacheFF` v3 hot cache, and strict RAII `.join()` shutdown.
+   - Named partitions backed by dedicated event-driven writer threads (`thread::park`/`unpark`) over lock-free `BoundedQueue` channels with group-commit batching, wait-free concurrent batch reads under a single QSBR pin, zero-dependency runtime-agnostic `core::future::Future` write/flush/compact APIs (`commit_async`, `flush_async`, `compact_async`), shared `DualCacheFF` v3 hot cache, and strict RAII `.join()` shutdown.
 
 ## Safety & Verification Boundary
 
 - **`#![no_std]` & `#![forbid(unsafe_code)]`** across the entire `cd_db` crate, tests, and examples.
+- Zero `tokio`, `futures`, or runtime crate bloat: async completion uses [`CompletionSignal`] + [`CompletionFuture`] (`core::future::Future` + `core::task::Waker`), working identically on `tokio`, `smol`, `embassy`, `wasm32`, or custom wakers. Reads stay strictly synchronous & wait-free so `QsbrGuard` is never held across `.await`.
 - All unsafe concurrency (`RcuCell`, `QsbrCollector`, `BoundedQueue`), ARM64 NEON predicates (`count_gt_u32`, `sum_gt_u32`, `filter_gt_u32`), and cache-line padding (`128B` on Apple Silicon / `64B` on x86_64) live exclusively inside `no_std_tool`.
-- Miri-verified (`cargo +nightly miri test --all-features --test core_and_concurrency`): 0 UB, 0 leaks, 0 data races.
+- Miri-verified (`cargo +nightly miri test --all-features --test core_and_concurrency`): **7/7 tests pass** (0 UB, 0 leaks, 0 data races).
 
 ## Apple Silicon M1 Benchmark (`examples/cddb_bench.rs`, `--release`)
 
@@ -28,6 +29,7 @@
 | **Embedded WAL Throughput** | `Sync` `265 ops/s` | **`AsyncGroupCommit` `43,355 ops/s`** | **163.8x** (`BufWriter` + persistent handle) |
 | **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `792.0 ns/op` | **Promoted `DualCacheFF` `12.8 ns/op`** | **62.1x** (`pread` `17.4x` vs open-per-read) |
 | **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `44.02 M` / `1.76M` | **Unified (`4` threads) `42.26 M` / `1.69M`** | **P50 `322 us`**, **`0` idle wakeups/sec** |
+| **Zero-Dep Async Future (`commit_async`)** | — | **`65,797 commits/s`** | **P50 `14 us`**, **P99 `25 us` (`0` `tokio` deps)** |
 
 ## Quick Start
 
@@ -45,16 +47,23 @@ db.execute_batch(&[QueryNode::CountGt { attr: "score", threshold: 100 }], |res| 
 let _ = db.compact().unwrap();
 ```
 
-### Multi-Partition Postgres-style (`CdDBDispatcher`)
+### Multi-Partition Postgres-style (`CdDBDispatcher`, Sync & Zero-Dep Async)
 
 ```rust
 use cd_db::{CacheConfig, CdDBDispatcher, QueryNode, WriteCommand, entity_with_int};
 
 let mut db = CdDBDispatcher::<1024, 64>::new_std("./cluster_data", CacheConfig::default());
 let users = db.register_partition("users").unwrap();
+
+// Sync path:
 users.send(WriteCommand::Insert(entity_with_int(1, "xp", 99))).unwrap();
 users.flush().unwrap();
 
+// Zero-dep async path (works on any executor via core::future::Future + Waker):
+// users.commit_async(WriteCommand::Insert(entity_with_int(2, "xp", 150))).await.unwrap();
+// let live_rows = users.compact_async().await.unwrap();
+
+// Wait-free sync read (never holds QsbrGuard across .await):
 db.execute_batch("users", &[QueryNode::Get { entity_id: 1, attr: "xp" }], |res| {
     assert_eq!(res.as_int(), Some(99));
 });

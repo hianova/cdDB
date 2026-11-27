@@ -3,8 +3,8 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicBool;
 
+use crate::core::async_signal::CompletionSignal;
 use crate::core::codec::{read_bytes, read_u32, read_u64};
 
 /// Fast `ahash`-backed hash map usable identically in `#![no_std]` and `std`.
@@ -253,7 +253,7 @@ impl WriteCommand {
 #[derive(Clone, Debug)]
 pub enum PartitionCommand {
     Write(WriteCommand),
-    Compact,
-    Flush(Option<Arc<AtomicBool>>),
+    Compact(Option<Arc<CompletionSignal<Result<usize, String>>>>),
+    Flush(Option<Arc<CompletionSignal<Result<(), &'static str>>>>),
     Shutdown,
 }
