@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Check bare-metal no_std
+        run: cargo check --no-default-features
+      - name: Check wasm32 bare-metal no_std
+        run: cargo check --target wasm32-unknown-unknown --no-default-features
+      - name: Run full test suite
+        run: cargo test --all-features
+      - name: Clippy deny warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Miri UB and data-race verification
+        run: cargo +nightly miri test --all-features --test core_and_concurrency

@@ -1,0 +1,242 @@
+//! SQLite-style embedded database engine unifying `#![no_std]` (`MemoryFs`) and `std` (`StdFs`).
+//!
+//! Combines wait-free RCU DOD columns, CRC32-framed WAL + `entities.bin` recovery,
+//! NEON vectorized analytics, and optional `DualCacheFF` v3 cold-to-hot promotion.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+#[cfg(feature = "dualcache-ff")]
+use crate::cache::{CacheConfig, ColdCache, ColdCacheHandle};
+use crate::core::column::TableEngine;
+use crate::core::commands::{Attributes, ColumnValue, EntityData, WriteCommand, AHashMap};
+use crate::core::query::{QueryNode, QueryResult, QuerySession};
+use crate::io::platform::FileSystem;
+use crate::io::storage::{Storage, collect_storage_ops};
+use crate::io::wal::{MemoryWal, NoopWal, WalProvider};
+#[cfg(feature = "std")]
+use crate::io::wal::{StdWal, WalMode};
+
+/// Embedded synchronous DOD columnar + WAL database usable in `#![no_std]` or on local disk (`std`).
+pub struct EmbeddedDb<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize = 64> {
+    table: TableEngine<BLOOM_WORDS, MAX_THREADS>,
+    storage: Storage<MAX_THREADS>,
+    wal: Arc<dyn WalProvider>,
+    #[cfg(feature = "dualcache-ff")]
+    cold_cache: Arc<ColdCache<MAX_THREADS>>,
+    #[cfg(feature = "dualcache-ff")]
+    partition_id: u32,
+}
+
+impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
+    EmbeddedDb<BLOOM_WORDS, MAX_THREADS>
+{
+    /// Opens an embedded database backed by real local OS files (`StdFs` + `StdWal`).
+    #[cfg(feature = "std")]
+    pub fn open(dir_path: &str, wal_mode: WalMode) -> Result<Self, String> {
+        let fs = Arc::new(crate::io::platform::StdFs);
+        let wal_path = format!("{}/wal.log", dir_path.trim_end_matches('/'));
+        fs.create_dir_all(dir_path)?;
+        let wal: Arc<dyn WalProvider> = match wal_mode {
+            WalMode::Noop => Arc::new(NoopWal),
+            _ => Arc::new(StdWal::new(wal_path, fs.clone(), wal_mode)?),
+        };
+        #[cfg(feature = "dualcache-ff")]
+        let cfg = CacheConfig::default();
+        #[cfg(not(feature = "dualcache-ff"))]
+        let cfg = ();
+        Self::open_with_fs(dir_path, fs, wal, 0, cfg)
+    }
+
+    /// Opens an embedded database backed by an arbitrary [`FileSystem`] (e.g., `MemoryFs` for `#![no_std]` / Miri).
+    pub fn open_memory(dir_path: &str, fs: Arc<dyn FileSystem>, use_wal: bool) -> Result<Self, String> {
+        let wal_path = format!("{}/wal.log", dir_path.trim_end_matches('/'));
+        let wal: Arc<dyn WalProvider> = if use_wal {
+            Arc::new(MemoryWal::new(wal_path, fs.clone()))
+        } else {
+            Arc::new(NoopWal)
+        };
+        #[cfg(feature = "dualcache-ff")]
+        let cfg = CacheConfig { daemon_mode: false };
+        #[cfg(not(feature = "dualcache-ff"))]
+        let cfg = ();
+        Self::open_with_fs(dir_path, fs, wal, 0, cfg)
+    }
+
+    /// Internal constructor shared across `MemoryFs` and `StdFs`, performing full crash recovery.
+    pub fn open_with_fs(
+        dir_path: &str,
+        fs: Arc<dyn FileSystem>,
+        wal: Arc<dyn WalProvider>,
+        partition_id: u32,
+        #[cfg(feature = "dualcache-ff")] cache_config: CacheConfig,
+        #[cfg(not(feature = "dualcache-ff"))] _cache_config: (),
+    ) -> Result<Self, String> {
+        let storage = Storage::open(String::from(dir_path), fs)?;
+        let table = TableEngine::new();
+
+        // 1. Restore committed entities from `entities.bin`.
+        let persisted = storage.load_all_live()?;
+        if !persisted.is_empty() {
+            table
+                .apply_batch(&[WriteCommand::BatchInsert(persisted)])
+                .map_err(String::from)?;
+        }
+
+        // 2. Replay WAL records to recover any writes not yet compacted/flushed to storage.
+        let wal_cmds = wal.replay()?;
+        if !wal_cmds.is_empty() {
+            table.apply_batch(&wal_cmds).map_err(String::from)?;
+        }
+
+        #[cfg(not(feature = "dualcache-ff"))]
+        let _ = partition_id;
+
+        Ok(Self {
+            table,
+            storage,
+            wal,
+            #[cfg(feature = "dualcache-ff")]
+            cold_cache: Arc::new(ColdCache::new(cache_config)),
+            #[cfg(feature = "dualcache-ff")]
+            partition_id,
+        })
+    }
+
+    pub fn table(&self) -> &TableEngine<BLOOM_WORDS, MAX_THREADS> {
+        &self.table
+    }
+
+    pub fn storage(&self) -> &Storage<MAX_THREADS> {
+        &self.storage
+    }
+
+    #[cfg(feature = "dualcache-ff")]
+    pub fn cold_cache(&self) -> &ColdCache<MAX_THREADS> {
+        &self.cold_cache
+    }
+
+    /// Writes a batch of commands durably through WAL -> Storage -> RAM columns.
+    pub fn apply_batch(&self, cmds: &[WriteCommand]) -> Result<(), String> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        let cmd_refs: Vec<&WriteCommand> = cmds.iter().collect();
+        self.wal.append_batch(&cmd_refs)?;
+        let (upserts, deletes) = collect_storage_ops(cmds);
+        self.storage.append_ops(&upserts, &deletes)?;
+        self.table.apply_batch(cmds).map_err(String::from)
+    }
+
+    pub fn insert_entity(&self, entity: EntityData) -> Result<(), String> {
+        self.apply_batch(&[WriteCommand::Insert(entity)])
+    }
+
+    pub fn insert(&self, entity_id: usize, attrs: AHashMap<String, ColumnValue>) -> Result<(), String> {
+        self.apply_batch(&[WriteCommand::insert_typed(entity_id, attrs)])
+    }
+
+    pub fn batch_insert(&self, entities: Vec<EntityData>) -> Result<(), String> {
+        self.apply_batch(&[WriteCommand::BatchInsert(entities)])
+    }
+
+    pub fn delete(&self, entity_id: usize) -> Result<(), String> {
+        self.apply_batch(&[WriteCommand::Delete { entity_id }])
+    }
+
+    /// Reads one entity via RAM RCU first, falling back to `DualCacheFF` -> cold `Storage`.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn get_entity_tiered(
+        &self,
+        entity_id: usize,
+        cache_handle: &ColdCacheHandle<MAX_THREADS>,
+    ) -> Option<EntityData> {
+        if let Some(in_ram) = self.table.snapshot_entity(entity_id) {
+            return Some(in_ram);
+        }
+        if let Some(cached) = self.cold_cache.get(self.partition_id, entity_id, cache_handle) {
+            return Some(cached);
+        }
+        let disk_entity = self.storage.read_entity(entity_id)?;
+        self.cold_cache
+            .insert(self.partition_id, disk_entity.clone(), cache_handle);
+        Some(disk_entity)
+    }
+
+    /// Direct cold/RAM lookup without `DualCacheFF`.
+    pub fn get_entity(&self, entity_id: usize) -> Option<EntityData> {
+        self.table
+            .snapshot_entity(entity_id)
+            .or_else(|| self.storage.read_entity(entity_id))
+    }
+
+    pub fn get_int(&self, entity_id: usize, attr: &str) -> Option<u32> {
+        let mut part = self.table.collector().domain().register()?;
+        let mut sess = QuerySession::new(&mut part, &self.table);
+        let mut out = None;
+        sess.execute_batch(&[QueryNode::Get { entity_id, attr }], |res| {
+            out = res.as_int();
+        });
+        out
+    }
+
+    pub fn get_str(&self, entity_id: usize, attr: &str) -> Option<String> {
+        let mut part = self.table.collector().domain().register()?;
+        let mut sess = QuerySession::new(&mut part, &self.table);
+        let mut out = None;
+        sess.execute_batch(&[QueryNode::Get { entity_id, attr }], |res| {
+            out = res.as_str().map(String::from);
+        });
+        out
+    }
+
+    pub fn get_blob(&self, entity_id: usize, attr: &str) -> Option<Vec<u8>> {
+        let mut part = self.table.collector().domain().register()?;
+        let mut sess = QuerySession::new(&mut part, &self.table);
+        let mut out = None;
+        sess.execute_batch(&[QueryNode::Get { entity_id, attr }], |res| {
+            out = res.as_blob().map(|b| b.to_vec());
+        });
+        out
+    }
+
+    /// Executes a batch of query nodes under a single QSBR critical-section pin.
+    pub fn execute_batch(&self, nodes: &[QueryNode<'_>], cb: impl FnMut(QueryResult<'_>)) {
+        if let Some(mut part) = self.table.collector().domain().register() {
+            let mut sess = QuerySession::new(&mut part, &self.table);
+            sess.execute_batch(nodes, cb);
+        }
+    }
+
+    /// Evicts `entity_id` from in-memory RAM columns so it remains persisted on disk (`entities.bin`).
+    pub fn evict_cold(&self, entity_id: usize) -> Result<bool, String> {
+        self.table.evict_from_memory(entity_id).map_err(String::from)
+    }
+
+    /// Flushes WAL, compacts `entities.bin`, and truncates the consumed WAL log.
+    pub fn compact(&self) -> Result<usize, String> {
+        self.wal.sync()?;
+        let live = self.storage.compact()?;
+        self.wal.truncate()?;
+        Ok(live)
+    }
+
+    /// Flushes pending WAL records cleanly.
+    pub fn sync(&self) -> Result<(), String> {
+        self.wal.sync()
+    }
+}
+
+/// Convenience helper for building an [`EntityData`] with one integer attribute.
+pub fn entity_with_int(entity_id: usize, key: &str, value: u32) -> EntityData {
+    let mut attributes_int = Attributes::new();
+    attributes_int.insert(String::from(key), value);
+    EntityData {
+        entity_id,
+        attributes: Attributes::new(),
+        attributes_int,
+        attributes_blob: Attributes::new(),
+    }
+}

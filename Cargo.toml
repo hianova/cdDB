@@ -1,72 +1,33 @@
-
-
 [package]
 name = "cd_db"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 license = "MIT"
-authors = ["hianova"]
-description = "A high-performance asynchronous tiered storage engine for cold data acceleration."
-readme = "ReadMe.md"
-repository = "https://github.com/hianova/cdDB"
-keywords = ["storage", "async", "tiered-storage", "dod", "monitoring"]
-categories = ["database-implementations", "data-structures"]
-exclude = [".DS_Store", "/target"]
-
+description = "Hardware-affinity DOD columnar + WAL tiered storage engine with #![forbid(unsafe_code)] atop no_std_tool and DualCache-FF"
+keywords = ["database", "columnar", "wal", "qsbr", "no_std"]
+categories = ["database-implementations", "data-structures", "no-std"]
 
 [lib]
 name = "cd_db"
 path = "src/lib.rs"
-doctest = false
-
-
-[dev-dependencies]
-hdrhistogram = "7.5"
-rand_distr = "0.4"
-
-crossbeam-utils = "0.8"
-rand = "0.8"
-tempfile = "3.10"
-
-
-[[bench]]
-name = "engine_bench"
-harness = false
-required-features = ["std"]
-
-
-
-[dependencies]
-arc-swap = { workspace = true }
-crossbeam-channel = { workspace = true }
-covopt-macro = { workspace = true }
-no_std_tool_macros = { workspace = true }
-no_std_tool = { workspace = true }
-ontology = { workspace = true }
-sha2 = { workspace = true }
-dualcache-ff = { path = "../../storage/DualCache-FF", version = "2.0.0", optional = true, default-features = false }
-tokio = { workspace = true, features = ["sync", "rt"], optional = true }
-memmap2 = { version = "0.9", optional = true }
-serde = { workspace = true, features = ["derive"] }
-bincode = "1.3.3"
-
 
 [features]
 default = ["std", "dualcache-ff"]
-std = ["dualcache-ff?/std", "dep:memmap2", "no_std_tool/std"]
+std = ["no_std_tool/std", "dualcache-ff?/std", "dualcache-ff?/daemon", "ahash/std", "hashbrown/default"]
 dualcache-ff = ["dep:dualcache-ff"]
-async = ["dep:tokio", "std"]
-covopt = []
 
-[profile.release]
-codegen-units = 1
-panic = "abort"
+[dependencies]
+no_std_tool = { path = "../no_std_tool", default-features = false, features = ["alloc"] }
+dualcache-ff = { path = "../DualCache-FF", default-features = false, features = ["alloc"], optional = true }
+ahash = { version = "0.8", default-features = false }
+hashbrown = { version = "0.14", default-features = false, features = ["ahash", "inline-more"] }
 
-[profile.test]
-debug = true
-panic = "abort"
+[[example]]
+name = "cddb_bench"
+required-features = ["std"]
 
-[profile.dev]
-debug = false
-panic = "abort"
+[lints.rust]
+warnings = "deny"
 
+[lints.clippy]
+all = "deny"

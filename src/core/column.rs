@@ -1,180 +1,100 @@
-use crate::AHashMap;
-use crate::core::atomic::{AtomicBool, AtomicPtr, Ordering};
-use crate::core::qsbr::WorkerState;
-use crate::core::rcu::{load_clone, load_ref, new_atomic_ptr};
+//! Data-Oriented Design (DOD) contiguous columnar arrays with validity bitmaps,
+//! RCU snapshot publishing, and NEON/scalar vectorized predicates from `no_std_tool`.
+
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[doc = " A typed collection of named columnar arrays, grouped by element type."]
-#[doc = ""]
-#[doc = " `Columns<N>` is the top-level container that maps column names to their"]
-#[doc = " corresponding [`ColumnArray`] instances.  Three column families are"]
-#[doc = " supported out of the box:"]
-#[doc = ""]
-#[doc = " * **str_cols** — UTF-8 string columns"]
-#[doc = " * **int_cols** — 32-bit unsigned integer columns"]
-#[doc = " * **blob_cols** — arbitrary byte-blob columns"]
-#[doc = ""]
-#[doc = " The const generic `N` is forwarded to every [`ColumnArray`] and controls"]
-#[doc = " the internal chunking granularity."]
-#[derive(Clone)]
-#[repr(C, align(64))]
-pub struct Columns<const N: usize> {
-    #[doc = " Named columns whose values are UTF-8 [`String`]s."]
-    pub str_cols: AHashMap<String, Arc<ColumnArray<String, N>>>,
-    #[doc = " Named columns whose values are unsigned 32-bit integers ([`u32`])."]
-    pub int_cols: AHashMap<String, Arc<ColumnArray<u32, N>>>,
-    #[doc = " Named columns whose values are raw byte blobs ([`Vec<u8>`])."]
-    pub blob_cols: AHashMap<String, Arc<ColumnArray<Vec<u8>, N>>>,
+use no_std_tool::collections::SimpleBloom;
+use no_std_tool::simd::{count_gt_u32, filter_gt_u32, sum_gt_u32};
+use no_std_tool::sync::SpinMutex;
+use no_std_tool::{QsbrCollector, QsbrGuard, RcuCell};
+
+use crate::core::commands::{
+    AHashMap, EntityData, WriteCommand, new_ahash_map,
+};
+
+/// Aggregation functions supported on numeric `u32` columns.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AggregateOp {
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Count,
 }
-impl<const N: usize> Default for Columns<N> {
-    fn default() -> Self {
-        Self::new()
-    }
+
+/// Output produced by [`ColumnData::aggregate`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum AggregateOutput {
+    Sum(u64),
+    Avg(f64),
+    Min(u32),
+    Max(u32),
+    Count(usize),
 }
-impl<const N: usize> Columns<N> {
-    #[doc = " Creates a new, empty [`Columns`] container with no columns registered."]
-    #[doc = ""]
-    #[doc = " All three column families (`str_cols`, `int_cols`, `blob_cols`) start"]
-    #[doc = " as empty hash-maps."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let cols = Columns::<1024>::new();"]
-    #[doc = " assert!(cols.str_cols.is_empty());"]
-    #[doc = " ```"]
-    pub fn new() -> Self {
-        Self {
-            str_cols: AHashMap::default(),
-            int_cols: AHashMap::default(),
-            blob_cols: AHashMap::default(),
-        }
-    }
-}
-#[doc = " An RCU snapshot pointer for a single entity, containing the entity ID and a map of"]
-#[doc = " attribute names to their column array indices."]
-#[doc = ""]
-#[doc = " This pointer is conceptually the \"row\" in our columnar store. By cloning this"]
-#[doc = " pointer (which only clones an `AHashMap` of `usize`), a reader can safely pin"]
-#[doc = " a specific snapshot of an entity's data."]
-#[derive(Clone, Debug, Default)]
-#[repr(C, align(64))]
-pub struct MultiVectorPointer {
-    pub entity_id: usize,
-    pub attribute_indices: AHashMap<String, usize>,
-}
-#[doc = " Contiguous columnar storage for values of type `T`, paired with a"]
-#[doc = " compact validity bitvector."]
-#[doc = ""]
-#[doc = " Each logical row maps to one element in `data` at the same index.  Whether"]
-#[doc = " that element holds a meaningful value is tracked by `valid`, a packed array"]
-#[doc = " of 64-bit words where bit `i` of word `i / 64` corresponds to row `i`."]
-#[doc = " A set bit means the slot is valid (non-null); a cleared bit means it is"]
-#[doc = " absent (null)."]
-#[doc = ""]
-#[doc = " `ColumnData<T>` is the snapshot type returned by"]
-#[doc = " [`ColumnArray::get_data_snapshot`] and the underlying value swapped"]
-#[doc = " atomically by writers."]
-#[derive(Clone)]
-#[repr(C, align(64))]
+
+/// Contiguous column vector paired with a packed 64-bit-word validity bitmap.
+#[derive(Clone, Debug)]
 pub struct ColumnData<T> {
-    #[doc = " The raw row values stored contiguously.  Slots whose validity bit is"]
-    #[doc = " cleared may contain stale or default-initialised data and **must not**"]
-    #[doc = " be read without first checking [`ColumnData::is_valid`]."]
     pub data: Vec<T>,
-    #[doc = " Packed validity bitvector.  Each `u64` word covers 64 consecutive rows."]
-    #[doc = " Bit `idx % 64` of word `idx / 64` is set when row `idx` is valid."]
     pub valid: Vec<u64>,
 }
+
 impl<T: Default + Clone> Default for ColumnData<T> {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl<T: Default + Clone> ColumnData<T> {
-    #[doc = " Creates a new, empty [`ColumnData`] with no rows."]
-    #[doc = ""]
-    #[doc = " Both the data vector and the validity bitvector start empty."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let cd = ColumnData::<u32>::new();"]
-    #[doc = " assert!(cd.is_empty());"]
-    #[doc = " ```"]
     pub fn new() -> Self {
         Self {
             data: Vec::new(),
             valid: Vec::new(),
         }
     }
-    #[doc = " Returns `true` if row `idx` is marked as valid (non-null)."]
-    #[doc = ""]
-    #[doc = " Rows that have never been written, or that have been explicitly"]
-    #[doc = " invalidated with [`set_valid`](Self::set_valid), return `false`."]
-    #[doc = " Indices beyond the current bitvector range are always `false`."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " cd.push(42);"]
-    #[doc = " assert!(cd.is_valid(0));"]
-    #[doc = " assert!(!cd.is_valid(1)); // out of range"]
-    #[doc = " ```"]
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(cap),
+            valid: Vec::with_capacity(cap.div_ceil(64)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     #[inline(always)]
     pub fn is_valid(&self, idx: usize) -> bool {
-        let block = idx / 64;
-        let bit = idx % 64;
-        if block < self.valid.len() {
-            (self.valid[block] & (1 << bit)) != 0
-        } else {
-            false
-        }
+        let block = idx >> 6;
+        let bit = idx & 63;
+        block < self.valid.len() && (self.valid[block] & (1u64 << bit)) != 0
     }
-    #[doc = " Sets or clears the validity bit for row `idx`."]
-    #[doc = ""]
-    #[doc = " If `idx` falls in a bitvector word that does not yet exist, the"]
-    #[doc = " `valid` vector is grown and zero-filled up to the required word."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " cd.push(10);"]
-    #[doc = " cd.set_valid(0, false); // logically delete the row"]
-    #[doc = " assert!(!cd.is_valid(0));"]
-    #[doc = " cd.set_valid(0, true);  // restore it"]
-    #[doc = " assert!(cd.is_valid(0));"]
-    #[doc = " ```"]
-    pub fn set_valid(&mut self, idx: usize, valid: bool) {
-        let block = idx / 64;
-        let bit = idx % 64;
+
+    #[inline]
+    pub fn set_valid(&mut self, idx: usize, is_valid: bool) {
+        let block = idx >> 6;
+        let bit = idx & 63;
         if block >= self.valid.len() {
+            if !is_valid {
+                return;
+            }
             self.valid.resize(block + 1, 0);
         }
-        if valid {
-            self.valid[block] |= 1 << bit;
+        if is_valid {
+            self.valid[block] |= 1u64 << bit;
         } else {
-            self.valid[block] &= !(1 << bit);
+            self.valid[block] &= !(1u64 << bit);
         }
     }
-    #[doc = " Returns a reference to the value at row `idx`, or `None` if the row"]
-    #[doc = " is invalid or `idx` is out of bounds."]
-    #[doc = ""]
-    #[doc = " This is the safe, validity-checked accessor.  It is equivalent to"]
-    #[doc = " calling [`is_valid`](Self::is_valid) followed by indexing into"]
-    #[doc = " `self.data`."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " cd.push(99);"]
-    #[doc = " assert_eq!(cd.get(0), Some(&99));"]
-    #[doc = " assert_eq!(cd.get(1), None); // out of bounds"]
-    #[doc = " ```"]
+
     #[inline(always)]
     pub fn get(&self, idx: usize) -> Option<&T> {
         if self.is_valid(idx) {
@@ -183,62 +103,8 @@ impl<T: Default + Clone> ColumnData<T> {
             None
         }
     }
-    #[doc = " Returns the total number of rows allocated in the data vector,"]
-    #[doc = " **including** any invalid (null) slots."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " assert_eq!(cd.len(), 0);"]
-    #[doc = " cd.push(1);"]
-    #[doc = " assert_eq!(cd.len(), 1);"]
-    #[doc = " ```"]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-    #[doc = " Returns `true` if the data vector contains no rows."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let cd = ColumnData::<u32>::new();"]
-    #[doc = " assert!(cd.is_empty());"]
-    #[doc = " ```"]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-    #[doc = " Appends `val` as a new valid row at the end of the column."]
-    #[doc = ""]
-    #[doc = " The validity bit for the new row is automatically set to `true`."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " cd.push(7);"]
-    #[doc = " assert_eq!(cd.get(0), Some(&7));"]
-    #[doc = " ```"]
-    pub fn push(&mut self, val: T) {
-        let idx = self.data.len();
-        self.data.push(val);
-        self.set_valid(idx, true);
-    }
-    #[doc = " Writes `val` to row `idx` and marks that row as valid."]
-    #[doc = ""]
-    #[doc = " If `idx` is beyond the current length of the data vector, the vector"]
-    #[doc = " is grown with [`T::default()`](Default::default) fill values.  The"]
-    #[doc = " intermediate rows created by the resize are **not** marked valid."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " cd.set(5, 42); // rows 0-4 are allocated but invalid"]
-    #[doc = " assert_eq!(cd.len(), 6);"]
-    #[doc = " assert_eq!(cd.get(5), Some(&42));"]
-    #[doc = " assert!(!cd.is_valid(0)); // gap rows are not valid"]
-    #[doc = " ```"]
+
+    #[inline]
     pub fn set(&mut self, idx: usize, val: T) {
         if idx >= self.data.len() {
             self.data.resize(idx + 1, T::default());
@@ -246,618 +112,493 @@ impl<T: Default + Clone> ColumnData<T> {
         self.data[idx] = val;
         self.set_valid(idx, true);
     }
-    #[doc = " Returns an iterator over all rows, yielding `Option<&T>`."]
-    #[doc = ""]
-    #[doc = " Each call to [`Iterator::next`] advances by one row.  Valid rows"]
-    #[doc = " produce `Some(&value)`; invalid (null) rows produce `None`."]
-    #[doc = " The iterator always yields exactly [`len`](Self::len) items."]
-    #[doc = ""]
-    #[doc = " See also [`ColumnDataIter`]."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let mut cd = ColumnData::<u32>::new();"]
-    #[doc = " cd.push(1);"]
-    #[doc = " cd.push(2);"]
-    #[doc = " cd.set_valid(0, false); // mark first row invalid"]
-    #[doc = " let items: Vec<_> = cd.iter().collect();"]
-    #[doc = " assert_eq!(items, vec![None, Some(&2)]);"]
-    #[doc = " ```"]
-    pub fn iter(&self) -> ColumnDataIter<'_, T> {
-        ColumnDataIter { col: self, idx: 0 }
+
+    #[inline]
+    pub fn push(&mut self, val: T) {
+        let idx = self.data.len();
+        self.data.push(val);
+        self.set_valid(idx, true);
     }
-}
-#[doc = " An iterator over the rows of a [`ColumnData<T>`]."]
-#[doc = ""]
-#[doc = " Created by [`ColumnData::iter`].  Each call to [`Iterator::next`] returns"]
-#[doc = " `Some(Option<&T>)` until all rows have been visited, then `None`."]
-#[doc = ""]
-#[doc = " * `Some(Some(&value))` — the row is valid and contains `value`."]
-#[doc = " * `Some(None)`         — the row exists but is invalid (null)."]
-#[doc = " * `None`               — the iterator is exhausted."]
-#[repr(C, align(64))]
-pub struct ColumnDataIter<'a, T> {
-    #[doc = " The [`ColumnData`] being iterated."]
-    col: &'a ColumnData<T>,
-    #[doc = " The index of the next row to yield."]
-    idx: usize,
-}
-impl<'a, T: Default + Clone> Iterator for ColumnDataIter<'a, T> {
-    type Item = Option<&'a T>;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.idx < self.col.len() {
-            let res = self.col.get(self.idx);
-            self.idx += 1;
-            Some(res)
-        } else {
-            None
+
+    #[inline]
+    pub fn clear_slot(&mut self, idx: usize) {
+        if idx < self.data.len() {
+            self.data[idx] = T::default();
         }
+        self.set_valid(idx, false);
     }
-}
-#[doc = " The core wait-free columnar storage structure."]
-#[doc = ""]
-#[doc = " `ColumnArray<T, N>` is the lowest-level building block of the database's"]
-#[doc = " column-oriented (Data-Oriented Design) storage layer.  It manages a"]
-#[doc = " heap-allocated [`ColumnData<T>`] behind an [`AtomicPtr`], enabling"]
-#[doc = " **wait-free reads** via Quiescent-State-Based Reclamation (QSBR):"]
-#[doc = ""]
-#[doc = " * **Readers** enter a QSBR-pinned region, load the pointer, perform their"]
-#[doc = "   work, and leave — all without taking any lock."]
-#[doc = " * **Writers** must call [`acquire_lock`](Self::acquire_lock) first, clone"]
-#[doc = "   the current data, mutate the clone, atomically swap the pointer, then"]
-#[doc = "   call [`release_lock`](Self::release_lock).  The old pointer is deferred"]
-#[doc = "   to the QSBR manager for safe reclamation once all readers have left."]
-#[doc = ""]
-#[doc = " The const generic `N` is reserved for future chunking/segmentation and is"]
-#[doc = " currently forwarded through the type system."]
-#[doc = ""]
-#[doc = " A companion [`waitlist`](Self::waitlist) pointer tracks row indices that"]
-#[doc = " are pending some deferred operation (e.g. delete tombstones)."]
-#[repr(C, align(64))]
-pub struct ColumnArray<T, const N: usize> {
-    #[doc = " Atomically-swapped pointer to the current [`ColumnData<T>`] snapshot."]
-    #[doc = ""]
-    #[doc = " Readers load this with `Ordering::Acquire` (via [`load_ref`]) while"]
-    #[doc = " inside a QSBR-pinned region.  Writers swap it with a freshly built"]
-    #[doc = " clone after acquiring [`write_guard`](Self::write_guard)."]
-    pub data: AtomicPtr<ColumnData<T>>,
-    #[doc = " Atomically-swapped pointer to the pending-operation waitlist."]
-    #[doc = ""]
-    #[doc = " The waitlist is a `Vec<usize>` of row indices that have been logically"]
-    #[doc = " deleted (or otherwise flagged) but not yet physically reclaimed."]
-    pub waitlist: AtomicPtr<Vec<usize>>,
-    #[doc = " Spin-lock flag that serialises concurrent writers."]
-    #[doc = ""]
-    #[doc = " `true` means a writer currently holds the lock.  Attempting to acquire"]
-    #[doc = " the lock while it is already held panics with a \"Data Race Detected\""]
-    #[doc = " message — see [`acquire_lock`](Self::acquire_lock)."]
-    pub(crate) write_guard: AtomicBool,
-}
-impl<T: Default + Clone, const N: usize> ColumnArray<T, N> {
-    #[doc = " Creates a new [`ColumnArray`] with an empty [`ColumnData`] and an"]
-    #[doc = " empty waitlist, both heap-allocated and owned by atomic pointers."]
-    #[doc = ""]
-    #[doc = " The write guard is initialised to `false` (unlocked)."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let col = ColumnArray::<u32, 1024>::new();"]
-    #[doc = " assert_eq!(col.get_element_pinned(0), None);"]
-    #[doc = " ```"]
-    pub fn new() -> Self {
-        Self {
-            data: new_atomic_ptr(ColumnData::new()),
-            waitlist: new_atomic_ptr(Vec::new()),
-            write_guard: AtomicBool::new(false),
+
+    /// Collects all valid elements in row order.
+    pub fn collect_valid(&self) -> Vec<T> {
+        let mut out = Vec::new();
+        for (idx, val) in self.data.iter().enumerate() {
+            if self.is_valid(idx) {
+                out.push(val.clone());
+            }
         }
-    }
-    #[doc = " Acquires the exclusive write lock for this column."]
-    #[doc = ""]
-    #[doc = " Uses an atomic swap on [`write_guard`](Self::write_guard) with"]
-    #[doc = " `SeqCst` ordering to ensure all prior memory operations are visible"]
-    #[doc = " before the lock is considered held."]
-    #[doc = ""]
-    #[doc = " After acquiring the lock, the caller must:"]
-    #[doc = " 1. Clone the current data via [`get_data_snapshot`](Self::get_data_snapshot)"]
-    #[doc = "    or a direct `load_clone`."]
-    #[doc = " 2. Mutate the clone."]
-    #[doc = " 3. Atomically swap the new data pointer in."]
-    #[doc = " 4. Defer the old pointer to the QSBR manager for safe reclamation."]
-    #[doc = " 5. Call [`release_lock`](Self::release_lock) when done."]
-    #[doc = ""]
-    #[doc = " # Panics"]
-    #[doc = ""]
-    #[doc = " Panics immediately with `\"Data Race Detected: Multiple writers"]
-    #[doc = " attempted to access the same ColumnArray!\"` if the lock is already"]
-    #[doc = " held.  This enforces the single-writer invariant at runtime."]
-    pub fn acquire_lock(&self) {
-        let mut backoff = no_std_tool::sync::Backoff::new();
-        while self
-            .write_guard
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            backoff.snooze();
-        }
-    }
-    #[doc = " Releases the exclusive write lock, making the column available for"]
-    #[doc = " subsequent writers."]
-    #[doc = ""]
-    #[doc = " This performs a `SeqCst` store of `false` to [`write_guard`](Self::write_guard)."]
-    #[doc = " It should always be called after [`acquire_lock`](Self::acquire_lock),"]
-    #[doc = " even if the write operation encounters an error."]
-    pub fn release_lock(&self) {
-        self.write_guard.store(false, Ordering::SeqCst);
-    }
-    #[doc = " Returns a clone of the element at row `idx`, or `None` if the row is"]
-    #[doc = " invalid or `idx` is out of bounds."]
-    #[doc = ""]
-    #[doc = " This method manages its own QSBR epoch: it calls `worker.enter()`,"]
-    #[doc = " reads the element, then calls `worker.leave()` before returning.  Use"]
-    #[doc = " [`get_element_pinned`](Self::get_element_pinned) when the caller is"]
-    #[doc = " already inside a pinned region."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let worker = WorkerState::new();"]
-    #[doc = " let col = ColumnArray::<u32, 1024>::new();"]
-    #[doc = " assert_eq!(col.get_element(0, &worker), None);"]
-    #[doc = " ```"]
-    pub fn get_element(&self, idx: usize, worker: &WorkerState) -> Option<T> {
-        worker.enter();
-        let data = load_ref(&self.data);
-        let val = data.get(idx).cloned();
-        worker.leave();
-        val
-    }
-    #[doc = " Returns a clone of the element at row `idx`, or `None` if the row is"]
-    #[doc = " invalid or `idx` is out of bounds."]
-    #[doc = ""]
-    #[doc = " **QSBR contract**: the caller **must** already be inside a"]
-    #[doc = " QSBR-pinned region (i.e. `worker.enter()` has been called and"]
-    #[doc = " `worker.leave()` has *not* yet been called).  This method does not"]
-    #[doc = " call `enter`/`leave` itself, making it cheaper for hot paths that"]
-    #[doc = " batch multiple reads inside a single pinned region."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " // Caller is responsible for the QSBR epoch:"]
-    #[doc = " worker.enter();"]
-    #[doc = " let val = col.get_element_pinned(0);"]
-    #[doc = " worker.leave();"]
-    #[doc = " ```"]
-    #[inline(always)]
-    pub fn get_element_pinned(&self, idx: usize) -> Option<T> {
-        let data = load_ref(&self.data);
-        data.get(idx).cloned()
-    }
-    #[doc = " Applies the closure `f` to a reference of the element at row `idx`,"]
-    #[doc = " returning `Some(R)` if the row is valid, or `None` otherwise."]
-    #[doc = ""]
-    #[doc = " This method manages its own QSBR epoch (`worker.enter()` /"]
-    #[doc = " `worker.leave()`), so the reference passed to `f` is guaranteed to"]
-    #[doc = " be live for the duration of the call.  Prefer"]
-    #[doc = " [`with_element_pinned`](Self::with_element_pinned) when already inside"]
-    #[doc = " a pinned region."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let worker = WorkerState::new();"]
-    #[doc = " let length = col.with_element(0, &worker, |s: &String| s.len());"]
-    #[doc = " ```"]
-    pub fn with_element<F, R>(&self, idx: usize, worker: &WorkerState, f: F) -> Option<R>
-    where
-        F: FnOnce(&T) -> R,
-    {
-        worker.enter();
-        let data = load_ref(&self.data);
-        let res = data.get(idx).map(f);
-        worker.leave();
-        res
-    }
-    #[doc = " Applies the closure `f` to a reference of the element at row `idx`,"]
-    #[doc = " returning `Some(R)` if the row is valid, or `None` otherwise."]
-    #[doc = ""]
-    #[doc = " **QSBR contract**: the caller **must** already be inside a"]
-    #[doc = " QSBR-pinned region.  This method skips the `enter`/`leave` calls,"]
-    #[doc = " making it the preferred choice when batching multiple element accesses"]
-    #[doc = " inside a single pinned region."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " worker.enter();"]
-    #[doc = " let len = col.with_element_pinned(0, |s: &String| s.len());"]
-    #[doc = " worker.leave();"]
-    #[doc = " ```"]
-    #[inline(always)]
-    pub fn with_element_pinned<F, R>(&self, idx: usize, f: F) -> Option<R>
-    where
-        F: FnOnce(&T) -> R,
-    {
-        let data = load_ref(&self.data);
-        data.get(idx).map(f)
-    }
-    #[doc = " Returns an owned deep clone of the current [`ColumnData<T>`] snapshot."]
-    #[doc = ""]
-    #[doc = " The clone is taken while holding a QSBR epoch (via `worker.enter()` /"]
-    #[doc = " `worker.leave()`), ensuring the pointer remains valid for the duration"]
-    #[doc = " of the clone.  The returned value is fully owned and independent of the"]
-    #[doc = " live atomic pointer."]
-    #[doc = ""]
-    #[doc = " This is the recommended way for a writer to read the current state"]
-    #[doc = " before constructing a modified copy."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let worker = WorkerState::new();"]
-    #[doc = " let snapshot = col.get_data_snapshot(&worker);"]
-    #[doc = " assert_eq!(snapshot.len(), col.data_len(&worker));"]
-    #[doc = " ```"]
-    pub fn get_data_snapshot(&self, worker: &WorkerState) -> ColumnData<T> {
-        worker.enter();
-        let data = load_clone(&self.data);
-        worker.leave();
-        data
-    }
-    #[doc = " Returns an owned clone of the current waitlist (`Vec<usize>`)."]
-    #[doc = ""]
-    #[doc = " The waitlist contains row indices that are pending deferred operations"]
-    #[doc = " (e.g. logical deletes awaiting physical reclamation).  The clone is"]
-    #[doc = " taken under a QSBR epoch for pointer safety."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let worker = WorkerState::new();"]
-    #[doc = " let wl = col.get_waitlist_snapshot(&worker);"]
-    #[doc = " // wl is an independent Vec<usize>"]
-    #[doc = " ```"]
-    pub fn get_waitlist_snapshot(&self, worker: &WorkerState) -> Vec<usize> {
-        worker.enter();
-        let wl = load_clone(&self.waitlist);
-        worker.leave();
-        wl
-    }
-    #[doc = " Returns the number of rows currently in the column (including invalid"]
-    #[doc = " slots), entering and leaving a QSBR epoch around the read."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let worker = WorkerState::new();"]
-    #[doc = " assert_eq!(col.data_len(&worker), 0);"]
-    #[doc = " ```"]
-    pub fn data_len(&self, worker: &WorkerState) -> usize {
-        worker.enter();
-        let data = load_ref(&self.data);
-        let len = data.len();
-        worker.leave();
-        len
-    }
-    #[doc = " Enters a QSBR epoch once and calls `f` with a reference to the"]
-    #[doc = " current [`ColumnData<T>`], then leaves the epoch."]
-    #[doc = ""]
-    #[doc = " Use this method when you need to perform **multiple reads** from the"]
-    #[doc = " same snapshot in a single operation — it is cheaper than calling"]
-    #[doc = " [`get_element`](Self::get_element) repeatedly, because only one"]
-    #[doc = " `enter`/`leave` pair is incurred regardless of how many fields of"]
-    #[doc = " the data are accessed inside `f`."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " let worker = WorkerState::new();"]
-    #[doc = " let sum = col.with_data(&worker, |data| {"]
-    #[doc = "     data.iter().flatten().sum::<u32>()"]
-    #[doc = " });"]
-    #[doc = " ```"]
-    pub fn with_data<F, R>(&self, worker: &WorkerState, f: F) -> R
-    where
-        F: FnOnce(&ColumnData<T>) -> R,
-    {
-        worker.enter();
-        let data = load_ref(&self.data);
-        let res = f(data);
-        worker.leave();
-        res
-    }
-    #[doc = " Calls `f` with a reference to the current [`ColumnData<T>`] without"]
-    #[doc = " managing the QSBR epoch."]
-    #[doc = ""]
-    #[doc = " **QSBR contract**: the caller **must** already be inside a"]
-    #[doc = " QSBR-pinned region.  This is the pinned-region counterpart of"]
-    #[doc = " [`with_data`](Self::with_data) and is appropriate when several"]
-    #[doc = " `ColumnArray` accesses are batched inside a single epoch."]
-    #[doc = ""]
-    #[doc = " # Examples"]
-    #[doc = ""]
-    #[doc = " ```"]
-    #[doc = " worker.enter();"]
-    #[doc = " let count = col.with_data_pinned(|data| data.len());"]
-    #[doc = " worker.leave();"]
-    #[doc = " ```"]
-    #[inline(always)]
-    pub fn with_data_pinned<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&ColumnData<T>) -> R,
-    {
-        let data = load_ref(&self.data);
-        f(data)
+        out
     }
 }
-impl<T: Default + Clone, const N: usize> Default for ColumnArray<T, N> {
+
+impl ColumnData<u32> {
+    /// Vectorized count of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
+    #[inline]
+    pub fn count_gt(&self, threshold: u32) -> usize {
+        count_gt_u32(&self.data, &self.valid, threshold)
+    }
+
+    /// Vectorized sum of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
+    #[inline]
+    pub fn sum_gt(&self, threshold: u32) -> u64 {
+        sum_gt_u32(&self.data, &self.valid, threshold)
+    }
+
+    /// Vectorized extraction of valid elements strictly greater than `threshold` into `out`.
+    #[inline]
+    pub fn filter_gt_into(&self, threshold: u32, out: &mut Vec<u32>) -> usize {
+        if out.len() < self.data.len() {
+            out.resize(self.data.len(), 0);
+        }
+        let written = filter_gt_u32(&self.data, &self.valid, threshold, out);
+        out.truncate(written);
+        written
+    }
+
+    /// Computes numeric aggregations respecting the packed validity bitmap.
+    pub fn aggregate(&self, op: AggregateOp) -> Option<AggregateOutput> {
+        let mut count = 0usize;
+        let mut sum = 0u64;
+        let mut min_v = u32::MAX;
+        let mut max_v = u32::MIN;
+
+        let len = self.data.len();
+        let full_words = len >> 6;
+        for w in 0..full_words {
+            let mut mask = self.valid.get(w).copied().unwrap_or(0);
+            let base = w << 6;
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                let v = self.data[base + tz];
+                count += 1;
+                sum += v as u64;
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+                mask &= mask - 1;
+            }
+        }
+        for idx in (full_words << 6)..len {
+            if self.is_valid(idx) {
+                let v = self.data[idx];
+                count += 1;
+                sum += v as u64;
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+        }
+
+        if count == 0 && !matches!(op, AggregateOp::Count) {
+            return None;
+        }
+        Some(match op {
+            AggregateOp::Count => AggregateOutput::Count(count),
+            AggregateOp::Sum => AggregateOutput::Sum(sum),
+            AggregateOp::Avg => AggregateOutput::Avg(sum as f64 / count as f64),
+            AggregateOp::Min => AggregateOutput::Min(min_v),
+            AggregateOp::Max => AggregateOutput::Max(max_v),
+        })
+    }
+}
+
+/// Wait-free RCU wrapper over a single mutable [`ColumnData<T>`].
+pub struct ColumnArray<T: Default + Clone + Send + Sync + 'static, const MAX_THREADS: usize> {
+    rcu: RcuCell<ColumnData<T>, MAX_THREADS>,
+}
+
+impl<T: Default + Clone + Send + Sync + 'static, const MAX_THREADS: usize> Default
+    for ColumnArray<T, MAX_THREADS>
+{
     fn default() -> Self {
         Self::new()
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::qsbr::QsbrManager;
-    use crate::core::rcu::{load_clone, swap_ptr};
-    #[test]
-    fn test_column_array_insertion() {
-        use crate::core::atomic::AtomicPtr;
-        use alloc::sync::Arc;
-        let workers = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        let idx1 = next.len();
-        next.push(42);
-        let mut next2 = next.clone();
-        let idx2 = next2.len();
-        next2.push(100);
-        let old = swap_ptr(&col.data, next2);
-        qsbr.defer_free(old);
-        col.release_lock();
-        assert_eq!(idx1, 0);
-        assert_eq!(idx2, 1);
-        let val1 = col.get_element_pinned(0).unwrap();
-        let val2 = col.get_element_pinned(1).unwrap();
-        assert_eq!(val1, 42);
-        assert_eq!(val2, 100);
+
+impl<T: Default + Clone + Send + Sync + 'static, const MAX_THREADS: usize>
+    ColumnArray<T, MAX_THREADS>
+{
+    pub fn new() -> Self {
+        Self {
+            rcu: RcuCell::new(ColumnData::new()),
+        }
     }
-    #[test]
-    fn test_column_data_basics() {
-        let mut cd = ColumnData::<u32>::new();
-        assert!(cd.is_empty());
-        assert_eq!(cd.len(), 0);
-        cd.push(10);
-        cd.push(20);
-        cd.push(30);
-        assert_eq!(cd.len(), 3);
-        assert!(!cd.is_empty());
-        assert_eq!(cd.get(0), Some(&10));
-        assert_eq!(cd.get(1), Some(&20));
-        assert_eq!(cd.get(2), Some(&30));
-        assert_eq!(cd.get(3), None);
-        assert!(cd.is_valid(0));
-        assert!(cd.is_valid(1));
-        assert!(cd.is_valid(2));
-        assert!(!cd.is_valid(3));
-        assert!(!cd.is_valid(1000));
+
+    #[inline(always)]
+    pub fn load<'g>(&'g self, guard: &'g QsbrGuard<'_, MAX_THREADS>) -> &'g ColumnData<T> {
+        self.rcu.load(guard)
     }
-    #[test]
-    fn test_column_data_set_valid() {
-        let mut cd = ColumnData::<u32>::new();
-        cd.push(10);
-        cd.push(20);
-        cd.push(30);
-        cd.set_valid(1, false);
-        assert!(!cd.is_valid(1));
-        assert_eq!(cd.get(1), None);
-        cd.set_valid(1, true);
-        assert!(cd.is_valid(1));
-        assert_eq!(cd.get(1), Some(&20));
-        cd.set_valid(200, true);
-        assert!(cd.is_valid(200));
-        cd.set_valid(200, false);
-        assert!(!cd.is_valid(200));
+
+    #[inline]
+    pub fn swap(&self, next: ColumnData<T>, collector: &QsbrCollector<MAX_THREADS>) {
+        self.rcu.swap(next, collector);
     }
-    #[test]
-    fn test_column_data_set() {
-        let mut cd = ColumnData::<u32>::new();
-        cd.set(5, 42);
-        assert_eq!(cd.len(), 6);
-        assert_eq!(cd.get(5), Some(&42));
-        assert!(!cd.is_valid(0));
-        assert!(!cd.is_valid(4));
-        cd.set(5, 99);
-        assert_eq!(cd.get(5), Some(&99));
+}
+
+/// Immutable RCU snapshot of a table's row directory and typed column handles.
+#[derive(Clone)]
+pub struct TableSnapshot<const MAX_THREADS: usize> {
+    pub entity_to_row: AHashMap<usize, usize>,
+    pub row_to_entity: Vec<Option<usize>>,
+    pub free_rows: Vec<usize>,
+    pub int_cols: AHashMap<String, Arc<ColumnArray<u32, MAX_THREADS>>>,
+    pub str_cols: AHashMap<String, Arc<ColumnArray<String, MAX_THREADS>>>,
+    pub blob_cols: AHashMap<String, Arc<ColumnArray<Vec<u8>, MAX_THREADS>>>,
+}
+
+impl<const MAX_THREADS: usize> Default for TableSnapshot<MAX_THREADS> {
+    fn default() -> Self {
+        Self::new()
     }
-    #[test]
-    fn test_column_data_iter_skips_invalid() {
-        let mut cd = ColumnData::<u32>::new();
-        cd.push(10);
-        cd.push(20);
-        cd.push(30);
-        cd.set_valid(1, false);
-        let items: Vec<Option<&u32>> = cd.iter().collect();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0], Some(&10));
-        assert_eq!(items[1], None);
-        assert_eq!(items[2], Some(&30));
+}
+
+impl<const MAX_THREADS: usize> TableSnapshot<MAX_THREADS> {
+    pub fn new() -> Self {
+        Self {
+            entity_to_row: new_ahash_map(),
+            row_to_entity: Vec::new(),
+            free_rows: Vec::new(),
+            int_cols: new_ahash_map(),
+            str_cols: new_ahash_map(),
+            blob_cols: new_ahash_map(),
+        }
     }
-    #[test]
-    fn test_column_data_iter_empty() {
-        let cd = ColumnData::<String>::new();
-        let items: Vec<Option<&String>> = cd.iter().collect();
-        assert!(items.is_empty());
+
+    pub fn live_entities(&self) -> usize {
+        self.entity_to_row.len()
     }
-    #[test]
-    fn test_column_data_default() {
-        let cd = ColumnData::<u32>::default();
-        assert!(cd.is_empty());
+
+    fn alloc_row(&mut self, entity_id: usize) -> usize {
+        if let Some(&existing) = self.entity_to_row.get(&entity_id) {
+            return existing;
+        }
+        let row = if let Some(reused) = self.free_rows.pop() {
+            self.row_to_entity[reused] = Some(entity_id);
+            reused
+        } else {
+            let idx = self.row_to_entity.len();
+            self.row_to_entity.push(Some(entity_id));
+            idx
+        };
+        self.entity_to_row.insert(entity_id, row);
+        row
     }
-    #[test]
-    fn test_columns_new_and_default() {
-        let cols = Columns::<1024>::new();
-        assert!(cols.str_cols.is_empty());
-        assert!(cols.int_cols.is_empty());
-        assert!(cols.blob_cols.is_empty());
-        let cols2 = Columns::<1024>::default();
-        assert!(cols2.str_cols.is_empty());
+
+    fn free_row(&mut self, entity_id: usize) -> Option<usize> {
+        let row = self.entity_to_row.remove(&entity_id)?;
+        if let Some(slot) = self.row_to_entity.get_mut(row) {
+            *slot = None;
+        }
+        self.free_rows.push(row);
+        Some(row)
     }
-    #[test]
-    fn test_column_array_get_element_pinned() {
-        use crate::core::atomic::AtomicPtr;
-        let workers = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(100);
-        next.push(200);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        assert_eq!(col.get_element_pinned(0), Some(100));
-        assert_eq!(col.get_element_pinned(1), Some(200));
-        assert_eq!(col.get_element_pinned(2), None);
+}
+
+fn stage_col_update<T, const M: usize>(
+    cols: &mut AHashMap<String, Arc<ColumnArray<T, M>>>,
+    staged: &mut AHashMap<String, ColumnData<T>>,
+    name: &str,
+    row: usize,
+    val: T,
+    guard: &QsbrGuard<'_, M>,
+) where
+    T: Default + Clone + Send + Sync + 'static,
+{
+    if let Some(buf) = staged.get_mut(name) {
+        buf.set(row, val);
+        return;
     }
-    #[test]
-    fn test_column_array_with_element_pinned() {
-        use crate::core::atomic::AtomicPtr;
-        let workers = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers);
-        let col = ColumnArray::<String, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push("hello".into());
-        next.push("world".into());
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        let len = col.with_element_pinned(0, |s| s.len());
-        assert_eq!(len, Some(5));
-        let none_result: Option<usize> = col.with_element_pinned(10, |s| s.len());
-        assert_eq!(none_result, None);
+    let mut col_data = if let Some(arr) = cols.get(name) {
+        arr.load(guard).clone()
+    } else {
+        cols.insert(String::from(name), Arc::new(ColumnArray::new()));
+        ColumnData::new()
+    };
+    col_data.set(row, val);
+    staged.insert(String::from(name), col_data);
+}
+
+fn clear_row_in_family<T, const M: usize>(
+    cols: &AHashMap<String, Arc<ColumnArray<T, M>>>,
+    staged: &mut AHashMap<String, ColumnData<T>>,
+    row: usize,
+    guard: &QsbrGuard<'_, M>,
+) where
+    T: Default + Clone + Send + Sync + 'static,
+{
+    for (name, arr) in cols {
+        if let Some(buf) = staged.get_mut(name) {
+            buf.clear_slot(row);
+        } else {
+            let snap = arr.load(guard);
+            if snap.is_valid(row) {
+                let mut cloned = snap.clone();
+                cloned.clear_slot(row);
+                staged.insert(name.clone(), cloned);
+            }
+        }
     }
-    #[test]
-    fn test_column_array_with_element() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(42);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        let worker = crate::core::qsbr::WorkerState::new();
-        let doubled = col.with_element(0, &worker, |v| *v * 2);
-        assert_eq!(doubled, Some(84));
-        let missing = col.with_element(5, &worker, |v| *v * 2);
-        assert_eq!(missing, None);
+}
+
+fn publish_staged<T, const M: usize>(
+    cols: &AHashMap<String, Arc<ColumnArray<T, M>>>,
+    staged: AHashMap<String, ColumnData<T>>,
+    collector: &QsbrCollector<M>,
+) where
+    T: Default + Clone + Send + Sync + 'static,
+{
+    for (name, data) in staged {
+        if let Some(arr) = cols.get(&name) {
+            arr.swap(data, collector);
+        }
     }
-    #[test]
-    fn test_column_array_get_element_with_worker() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(77);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        let worker = crate::core::qsbr::WorkerState::new();
-        assert_eq!(col.get_element(0, &worker), Some(77));
-        assert_eq!(col.get_element(1, &worker), None);
+}
+
+/// Bare-metal (`#![no_std]`) wait-free DOD columnar table engine protected by QSBR + Bloom.
+pub struct TableEngine<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize = 64> {
+    collector: Arc<QsbrCollector<MAX_THREADS>>,
+    snapshot: RcuCell<TableSnapshot<MAX_THREADS>, MAX_THREADS>,
+    bloom: SimpleBloom<BLOOM_WORDS>,
+    writer_lock: SpinMutex<TableSnapshot<MAX_THREADS>>,
+}
+
+impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize> Default
+    for TableEngine<BLOOM_WORDS, MAX_THREADS>
+{
+    fn default() -> Self {
+        Self::new()
     }
-    #[test]
-    fn test_column_array_with_data() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(1);
-        next.push(2);
-        next.push(3);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        let worker = crate::core::qsbr::WorkerState::new();
-        let sum = col.with_data(&worker, |data| data.iter().flatten().sum::<u32>());
-        assert_eq!(sum, 6);
+}
+
+impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
+    TableEngine<BLOOM_WORDS, MAX_THREADS>
+{
+    pub fn new() -> Self {
+        Self {
+            collector: Arc::new(QsbrCollector::new()),
+            snapshot: RcuCell::new(TableSnapshot::new()),
+            bloom: SimpleBloom::new(),
+            writer_lock: SpinMutex::new(TableSnapshot::new()),
+        }
     }
-    #[test]
-    fn test_column_array_with_data_pinned() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(10);
-        next.push(20);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        let count = col.with_data_pinned(|data| data.len());
-        assert_eq!(count, 2);
+
+    #[inline(always)]
+    pub fn collector(&self) -> &Arc<QsbrCollector<MAX_THREADS>> {
+        &self.collector
     }
-    #[test]
-    fn test_column_array_get_data_snapshot() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(5);
-        next.push(15);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        let worker = crate::core::qsbr::WorkerState::new();
-        let snapshot = col.get_data_snapshot(&worker);
-        assert_eq!(snapshot.len(), 2);
-        assert_eq!(snapshot.get(0), Some(&5));
-        assert_eq!(snapshot.get(1), Some(&15));
+
+    #[inline(always)]
+    pub fn bloom(&self) -> &SimpleBloom<BLOOM_WORDS> {
+        &self.bloom
     }
-    #[test]
-    fn test_column_array_get_waitlist_snapshot() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let _qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        let worker = crate::core::qsbr::WorkerState::new();
-        let wl = col.get_waitlist_snapshot(&worker);
-        assert!(wl.is_empty());
+
+    /// Loads the current RCU snapshot under a caller's active [`QsbrGuard`].
+    #[inline(always)]
+    pub fn load_snapshot<'g>(
+        &'g self,
+        guard: &'g QsbrGuard<'_, MAX_THREADS>,
+    ) -> &'g TableSnapshot<MAX_THREADS> {
+        self.snapshot.load(guard)
     }
-    #[test]
-    fn test_column_array_data_len() {
-        use crate::core::atomic::AtomicPtr;
-        let workers_ptr = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
-        let mut qsbr = QsbrManager::new(workers_ptr);
-        let col = ColumnArray::<u32, 1024>::new();
-        let worker = crate::core::qsbr::WorkerState::new();
-        assert_eq!(col.data_len(&worker), 0);
-        col.acquire_lock();
-        let mut next = load_clone(&col.data);
-        next.push(1);
-        let old = swap_ptr(&col.data, next);
-        qsbr.defer_free(old);
-        col.release_lock();
-        assert_eq!(col.data_len(&worker), 1);
+
+    /// Returns whether `entity_id` is likely present according to the lock-free Bloom filter.
+    #[inline(always)]
+    pub fn may_contain(&self, entity_id: usize) -> bool {
+        self.bloom.contains(&entity_id)
     }
-    #[test]
-    fn test_column_array_default() {
-        let col = ColumnArray::<u32, 1024>::default();
-        assert_eq!(col.get_element_pinned(0), None);
+
+    /// Atomically applies a batch of [`WriteCommand`]s under a single group RCU publish.
+    pub fn apply_batch(&self, cmds: &[WriteCommand]) -> Result<(), &'static str> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        let mut snap = self
+            .writer_lock
+            .lock()
+            .map_err(|_| "writer lock poisoned")?;
+
+        let mut int_staged: AHashMap<String, ColumnData<u32>> = new_ahash_map();
+        let mut str_staged: AHashMap<String, ColumnData<String>> = new_ahash_map();
+        let mut blob_staged: AHashMap<String, ColumnData<Vec<u8>>> = new_ahash_map();
+
+        {
+            let mut part = self
+                .collector
+                .domain()
+                .register()
+                .ok_or("QSBR participant slots exhausted")?;
+            let guard = part.pin();
+
+            for cmd in cmds {
+                match cmd {
+                    WriteCommand::Insert(entity) => {
+                        Self::apply_insert_entity(
+                            &mut snap,
+                            entity,
+                            &mut int_staged,
+                            &mut str_staged,
+                            &mut blob_staged,
+                            &guard,
+                        );
+                        self.bloom.insert(&entity.entity_id);
+                    }
+                    WriteCommand::BatchInsert(entities) => {
+                        for entity in entities {
+                            Self::apply_insert_entity(
+                                &mut snap,
+                                entity,
+                                &mut int_staged,
+                                &mut str_staged,
+                                &mut blob_staged,
+                                &guard,
+                            );
+                            self.bloom.insert(&entity.entity_id);
+                        }
+                    }
+                    WriteCommand::Delete { entity_id } => {
+                        if let Some(row) = snap.free_row(*entity_id) {
+                            clear_row_in_family(&snap.int_cols, &mut int_staged, row, &guard);
+                            clear_row_in_family(&snap.str_cols, &mut str_staged, row, &guard);
+                            clear_row_in_family(&snap.blob_cols, &mut blob_staged, row, &guard);
+                        }
+                    }
+                }
+            }
+        }
+
+        publish_staged(&snap.int_cols, int_staged, &self.collector);
+        publish_staged(&snap.str_cols, str_staged, &self.collector);
+        publish_staged(&snap.blob_cols, blob_staged, &self.collector);
+        self.snapshot.swap(snap.clone(), &self.collector);
+        drop(snap);
+
+        let _ = self.collector.collect();
+        Ok(())
+    }
+
+    fn apply_insert_entity(
+        snap: &mut TableSnapshot<MAX_THREADS>,
+        entity: &EntityData,
+        int_staged: &mut AHashMap<String, ColumnData<u32>>,
+        str_staged: &mut AHashMap<String, ColumnData<String>>,
+        blob_staged: &mut AHashMap<String, ColumnData<Vec<u8>>>,
+        guard: &QsbrGuard<'_, MAX_THREADS>,
+    ) {
+        let is_existing = snap.entity_to_row.contains_key(&entity.entity_id);
+        let row = snap.alloc_row(entity.entity_id);
+        if is_existing {
+            clear_row_in_family(&snap.int_cols, int_staged, row, guard);
+            clear_row_in_family(&snap.str_cols, str_staged, row, guard);
+            clear_row_in_family(&snap.blob_cols, blob_staged, row, guard);
+        }
+        for (k, &v) in entity.attributes_int.iter() {
+            stage_col_update(&mut snap.int_cols, int_staged, k, row, v, guard);
+        }
+        for (k, v) in entity.attributes.iter() {
+            stage_col_update(&mut snap.str_cols, str_staged, k, row, v.clone(), guard);
+        }
+        for (k, v) in entity.attributes_blob.iter() {
+            stage_col_update(&mut snap.blob_cols, blob_staged, k, row, v.clone(), guard);
+        }
+    }
+
+    /// Evicts `entity_id` from in-memory RAM columns without removing it from persistent storage,
+    /// forcing subsequent reads to exercise the cold disk + `DualCacheFF` promotion path.
+    pub fn evict_from_memory(&self, entity_id: usize) -> Result<bool, &'static str> {
+        let mut snap = self
+            .writer_lock
+            .lock()
+            .map_err(|_| "writer lock poisoned")?;
+        let Some(row) = snap.free_row(entity_id) else {
+            return Ok(false);
+        };
+        let mut int_staged: AHashMap<String, ColumnData<u32>> = new_ahash_map();
+        let mut str_staged: AHashMap<String, ColumnData<String>> = new_ahash_map();
+        let mut blob_staged: AHashMap<String, ColumnData<Vec<u8>>> = new_ahash_map();
+
+        {
+            let mut part = self
+                .collector
+                .domain()
+                .register()
+                .ok_or("QSBR participant slots exhausted")?;
+            let guard = part.pin();
+            clear_row_in_family(&snap.int_cols, &mut int_staged, row, &guard);
+            clear_row_in_family(&snap.str_cols, &mut str_staged, row, &guard);
+            clear_row_in_family(&snap.blob_cols, &mut blob_staged, row, &guard);
+        }
+
+        publish_staged(&snap.int_cols, int_staged, &self.collector);
+        publish_staged(&snap.str_cols, str_staged, &self.collector);
+        publish_staged(&snap.blob_cols, blob_staged, &self.collector);
+        self.snapshot.swap(snap.clone(), &self.collector);
+        drop(snap);
+
+        let _ = self.collector.collect();
+        Ok(true)
+    }
+
+    /// Reads the complete in-memory [`EntityData`] row for `entity_id` if resident in RAM.
+    pub fn snapshot_entity(&self, entity_id: usize) -> Option<EntityData> {
+        let mut part = self.collector.domain().register()?;
+        let guard = part.pin();
+        let snap = self.snapshot.load(&guard);
+        let &row = snap.entity_to_row.get(&entity_id)?;
+        let mut attrs_int = crate::core::commands::Attributes::new();
+        for (name, arr) in &snap.int_cols {
+            if let Some(&v) = arr.load(&guard).get(row) {
+                attrs_int.insert(name.clone(), v);
+            }
+        }
+        let mut attrs_str = crate::core::commands::Attributes::new();
+        for (name, arr) in &snap.str_cols {
+            if let Some(v) = arr.load(&guard).get(row) {
+                attrs_str.insert(name.clone(), v.clone());
+            }
+        }
+        let mut attrs_blob = crate::core::commands::Attributes::new();
+        for (name, arr) in &snap.blob_cols {
+            if let Some(v) = arr.load(&guard).get(row) {
+                attrs_blob.insert(name.clone(), v.clone());
+            }
+        }
+        Some(EntityData {
+            entity_id,
+            attributes: attrs_str,
+            attributes_int: attrs_int,
+            attributes_blob: attrs_blob,
+        })
+    }
+
+    /// Advances QSBR epochs and reclaims retired column snapshots.
+    pub fn reclaim(&self) -> usize {
+        self.collector.collect()
+    }
+
+    /// Number of resident entities currently indexed in RAM columns.
+    pub fn live_entities(&self) -> usize {
+        self.collector
+            .domain()
+            .register()
+            .map(|mut p| {
+                let g = p.pin();
+                self.snapshot.load(&g).live_entities()
+            })
+            .unwrap_or(0)
     }
 }

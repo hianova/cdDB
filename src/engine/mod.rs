@@ -1,8 +1,11 @@
-pub mod archive;
+#[cfg(feature = "std")]
 pub mod dispatcher;
-pub mod facade;
-pub mod index;
-pub mod partition;
+pub mod embedded;
+#[cfg(feature = "std")]
 pub mod simple_kv;
-pub mod reader;
-pub mod typed_cache;
+
+#[cfg(feature = "std")]
+pub use dispatcher::{CdDBDispatcher, DbMetrics, PartitionMetrics, PartitionWriter};
+pub use embedded::EmbeddedDb;
+#[cfg(feature = "std")]
+pub use simple_kv::SimpleKvStore;

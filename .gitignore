@@ -1,4 +1,5 @@
 /target
-.DS_Store
-test_part/entities.bin
-test_part/
+*.DS_Store
+*.profraw
+*.profdata
+Cargo.lock

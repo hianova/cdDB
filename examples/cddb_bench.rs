@@ -1,0 +1,236 @@
+#![forbid(unsafe_code)]
+
+use cd_db::{
+    CacheConfig, CdDBDispatcher, ColumnData, EmbeddedDb, QueryNode, QuerySession, WalMode,
+    WriteCommand, entity_with_int,
+};
+use core::time::Duration;
+use no_std_tool::simd::{count_gt_u32_scalar, filter_gt_u32_scalar, sum_gt_u32_scalar};
+use std::collections::HashMap;
+use std::hint::black_box;
+use std::sync::{Arc, Barrier, RwLock};
+use std::thread;
+use std::time::Instant;
+
+fn bench_neon_columnar() {
+    const N: usize = 4_000_000;
+    let mut col = ColumnData::<u32>::with_capacity(N);
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..N {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let v = (rng % 1000) as u32;
+        col.data.push(v);
+        if i % 8 != 0 {
+            col.set_valid(i, true);
+        }
+    }
+    let thresh = 500;
+
+    // Warmup & verify parity
+    assert_eq!(
+        col.count_gt(thresh),
+        count_gt_u32_scalar(&col.data, &col.valid, thresh)
+    );
+    assert_eq!(
+        col.sum_gt(thresh),
+        sum_gt_u32_scalar(&col.data, &col.valid, thresh)
+    );
+
+    let iters = 20usize;
+    let t0 = Instant::now();
+    let mut scalar_sink = 0u64;
+    for _ in 0..iters {
+        scalar_sink ^= count_gt_u32_scalar(&col.data, &col.valid, thresh) as u64;
+        scalar_sink ^= sum_gt_u32_scalar(&col.data, &col.valid, thresh);
+    }
+    let scalar_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let t1 = Instant::now();
+    let mut neon_sink = 0u64;
+    for _ in 0..iters {
+        neon_sink ^= col.count_gt(thresh) as u64;
+        neon_sink ^= col.sum_gt(thresh);
+    }
+    let neon_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    assert_eq!(scalar_sink, neon_sink);
+
+    let mut out_buf = Vec::new();
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        black_box(col.filter_gt_into(thresh, &mut out_buf));
+    }
+    let filter_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let mut scalar_out = vec![0u32; N];
+    let sw = filter_gt_u32_scalar(&col.data, &col.valid, thresh, &mut scalar_out);
+    assert_eq!(out_buf.len(), sw);
+
+    let gb = ((N * 4) as f64 * 2.0) / 1e9;
+    println!(
+        "[Bench 1] DOD Columnar Scan (4M u32, 2 passes): Scalar={scalar_ms:.3} ms | NEON={neon_ms:.3} ms ({:.2} GB/s, {:.2}x) | NEON filter_gt={filter_ms:.3} ms",
+        gb / (neon_ms / 1e3),
+        scalar_ms / neon_ms,
+    );
+}
+
+fn bench_rcu_batch_queries() {
+    const ROWS: usize = 4_096;
+    const OPS_PER_THREAD: usize = 500_000;
+    const BATCH: usize = 64;
+
+    let mut db = CdDBDispatcher::<4096, 64>::new_memory(
+        "bench_rcu",
+        CacheConfig { daemon_mode: false },
+    );
+    let tx = db.register_partition_with_wal("hot", WalMode::Noop).unwrap();
+    let entities: Vec<_> = (0..ROWS)
+        .map(|i| entity_with_int(i, "score", (i as u32).wrapping_mul(7)))
+        .collect();
+    tx.send(WriteCommand::BatchInsert(entities)).unwrap();
+    tx.flush().unwrap();
+
+    let table = db.partition_table("hot").unwrap();
+    let mut map = HashMap::with_capacity(ROWS);
+    for i in 0..ROWS {
+        map.insert(i, (i as u32).wrapping_mul(7));
+    }
+    let rw = Arc::new(RwLock::new(map));
+
+    for threads in [1usize, 4] {
+        // RwLock baseline
+        let bar_rw = Arc::new(Barrier::new(threads));
+        let t_rw = Instant::now();
+        thread::scope(|s| {
+            for tid in 0..threads {
+                let m = Arc::clone(&rw);
+                let b = Arc::clone(&bar_rw);
+                s.spawn(move || {
+                    let mut rng = 0x1234_5678_u64 ^ (tid as u64 + 1).wrapping_mul(0x9E37_79B9);
+                    b.wait();
+                    for _ in 0..OPS_PER_THREAD {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let eid = (rng as usize) & (ROWS - 1);
+                        let g = m.read().unwrap();
+                        black_box(g.get(&eid).copied());
+                    }
+                });
+            }
+        });
+        let rw_mqps = (threads * OPS_PER_THREAD) as f64 / t_rw.elapsed().as_secs_f64() / 1e6;
+
+        // cdDB wait-free single-pin batch queries (64 Gets per QSBR pin)
+        let bar_cd = Arc::new(Barrier::new(threads));
+        let t_cd = Instant::now();
+        thread::scope(|s| {
+            for tid in 0..threads {
+                let tbl = Arc::clone(&table);
+                let b = Arc::clone(&bar_cd);
+                s.spawn(move || {
+                    let mut part = tbl.collector().domain().register().unwrap();
+                    let mut rng = 0x1234_5678_u64 ^ (tid as u64 + 1).wrapping_mul(0x9E37_79B9);
+                    let mut nodes = Vec::with_capacity(BATCH);
+                    b.wait();
+                    for _ in 0..(OPS_PER_THREAD / BATCH) {
+                        nodes.clear();
+                        for _ in 0..BATCH {
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let eid = (rng as usize) & (ROWS - 1);
+                            nodes.push(QueryNode::Get {
+                                entity_id: eid,
+                                attr: "score",
+                            });
+                        }
+                        let mut sess = QuerySession::new(&mut part, &tbl);
+                        sess.execute_batch(&nodes, |res| {
+                            black_box(res);
+                        });
+                    }
+                });
+            }
+        });
+        let cd_mqps = (threads * OPS_PER_THREAD) as f64 / t_cd.elapsed().as_secs_f64() / 1e6;
+        println!(
+            "[Bench 2] Wait-Free Batch Query ({threads}T, 64/pin): RwLock={rw_mqps:6.2} M QPS | cdDB={cd_mqps:6.2} M QPS ({:.2}x)",
+            cd_mqps / rw_mqps
+        );
+    }
+}
+
+fn bench_cold_vs_dualcache_and_wal() {
+    let tmp = std::env::temp_dir().join(format!("cddb_v3_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let path_str = tmp.to_string_lossy().into_owned();
+
+    // 1. WAL Sync vs AsyncGroupCommit throughput
+    let sync_dir = format!("{path_str}/wal_sync");
+    let sync_db = EmbeddedDb::<256, 16>::open(&sync_dir, WalMode::Sync).unwrap();
+    let t_sync = Instant::now();
+    for id in 0..200usize {
+        sync_db
+            .insert_entity(entity_with_int(id, "k", id as u32))
+            .unwrap();
+    }
+    let sync_ops = 200.0 / t_sync.elapsed().as_secs_f64();
+
+    let async_dir = format!("{path_str}/wal_async");
+    let async_db = EmbeddedDb::<256, 16>::open(
+        &async_dir,
+        WalMode::AsyncGroupCommit(Duration::from_millis(2)),
+    )
+    .unwrap();
+    let t_async = Instant::now();
+    for id in 0..5_000usize {
+        async_db
+            .insert_entity(entity_with_int(id, "k", id as u32))
+            .unwrap();
+    }
+    async_db.sync().unwrap();
+    let async_ops = 5_000.0 / t_async.elapsed().as_secs_f64();
+
+    println!(
+        "[Bench 3] Embedded WAL Throughput: Sync={sync_ops:7.0} ops/s | AsyncGroupCommit={async_ops:9.0} ops/s ({:.1}x)",
+        async_ops / sync_ops
+    );
+
+    // 2. Cold Disk Storage read vs DualCacheFF v3 Hot Tier
+    let cold_id = 42usize;
+    let _ = async_db.evict_cold(cold_id).unwrap();
+    let iters_cold = 2_000usize;
+    let t_cold = Instant::now();
+    for _ in 0..iters_cold {
+        black_box(async_db.storage().read_entity(cold_id));
+    }
+    let cold_ns = t_cold.elapsed().as_nanos() as f64 / iters_cold as f64;
+
+    let cache_h = async_db.cold_cache().register_thread();
+    // Promote once via get_entity_tiered, then measure DualCacheFF L1/T0 hit latency.
+    black_box(async_db.get_entity_tiered(cold_id, &cache_h));
+    let iters_hot = 200_000usize;
+    let t_hot = Instant::now();
+    for _ in 0..iters_hot {
+        black_box(async_db.get_entity_tiered(cold_id, &cache_h));
+    }
+    let hot_ns = t_hot.elapsed().as_nanos() as f64 / iters_hot as f64;
+    println!(
+        "[Bench 4] Cold Storage vs DualCacheFF v3 Tiering: Disk={cold_ns:7.1} ns/op | Promoted DualCacheFF={hot_ns:5.1} ns/op ({:.1}x faster)",
+        cold_ns / hot_ns
+    );
+
+    drop(cache_h);
+    drop(async_db);
+    drop(sync_db);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn main() {
+    println!("=== cdDB v3 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
+    bench_neon_columnar();
+    bench_rcu_batch_queries();
+    bench_cold_vs_dualcache_and_wal();
+}
