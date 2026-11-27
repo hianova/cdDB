@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use cd_db::{
-    CacheConfig, CdDBDispatcher, ColumnData, EmbeddedDb, QueryNode, QuerySession, WalMode,
+    CacheConfig, CdDBDispatcher, CmpOp, ColumnData, ColumnarSnapshotReader,
+    ColumnarSnapshotWriter, DictColumn, EmbeddedDb, QueryNode, QuerySession, StdFs, WalMode,
     WriteCommand, entity_with_int,
 };
 use core::time::Duration;
@@ -449,6 +450,65 @@ fn bench_zero_dep_async_futures() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+fn bench_time_scale_columnar_projection() {
+    const ROWS: usize = 1_500_000;
+    let terms = [
+        "fracton dipole",
+        "surface code",
+        "causal wormhole",
+        "agent skills",
+        "wait-free qsbr",
+        "paged cow",
+    ];
+    let mut event_ts = ColumnData::<u32>::with_capacity(ROWS);
+    let mut term_dict = DictColumn::with_capacity(ROWS, terms.len());
+    for i in 0..ROWS {
+        let day = 20210101u32 + ((i as u32) % 2_000);
+        event_ts.push(day);
+        term_dict.push(terms[i % terms.len()]);
+    }
+
+    let tmp = std::env::temp_dir().join(format!("cddb_cdcs_bench_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let snap_path = tmp.join("time_radar_slice.cdcs").to_string_lossy().into_owned();
+    let fs = StdFs;
+
+    let t_save = Instant::now();
+    let mut writer = ColumnarSnapshotWriter::new();
+    writer.add_u32_column("event_ts", &event_ts);
+    writer.add_dict_column("term", &term_dict);
+    writer.write_to(&fs, &snap_path).unwrap();
+    let save_ms = t_save.elapsed().as_secs_f64() * 1e3;
+
+    let t_load = Instant::now();
+    let loaded_ts = ColumnarSnapshotReader::load_u32_column(&fs, &snap_path, "event_ts").unwrap();
+    let loaded_dict = ColumnarSnapshotReader::load_dict_column(&fs, &snap_path, "term").unwrap();
+    let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+
+    let cutoff = 20211101u32;
+    let iters = 20usize;
+    let t_le = Instant::now();
+    let mut le_cnt = 0usize;
+    for _ in 0..iters {
+        le_cnt = black_box(loaded_ts.count_cmp(CmpOp::Le, cutoff));
+    }
+    let le_ms = t_le.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    let gb_s = ((ROWS * 4) as f64 / 1e9) / (le_ms / 1e3);
+
+    let t_eq = Instant::now();
+    let mut eq_cnt = 0usize;
+    for _ in 0..iters {
+        eq_cnt = black_box(loaded_dict.count_eq("causal wormhole"));
+    }
+    let eq_ms = t_eq.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    println!(
+        "[Bench 8] 1.5M-Row Time-Scale Columnar Snapshot & NEON Scan: save={save_ms:.1} ms | proj_load={load_ms:.1} ms | NEON <= cut ({le_cnt} hits)={le_ms:.3} ms ({gb_s:.2} GB/s) | Dict == term ({eq_cnt} hits)={eq_ms:.3} ms"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 fn main() {
     println!("=== cdDB v3 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
     bench_neon_columnar();
@@ -457,4 +517,5 @@ fn main() {
     bench_daemon_cluster_ablation();
     bench_paged_1m_cow();
     bench_zero_dep_async_futures();
+    bench_time_scale_columnar_projection();
 }

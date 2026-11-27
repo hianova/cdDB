@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use no_std_tool::simd::CmpOp;
 use no_std_tool::{QsbrGuard, QsbrParticipant};
 
 use crate::core::column::{AggregateOp, AggregateOutput, TableEngine};
@@ -30,12 +31,27 @@ pub enum QueryNode<'a> {
         attr: &'a str,
         threshold: u32,
     },
+    FilterCmp {
+        attr: &'a str,
+        op: CmpOp,
+        threshold: u32,
+    },
     CountGt {
         attr: &'a str,
         threshold: u32,
     },
+    CountCmp {
+        attr: &'a str,
+        op: CmpOp,
+        threshold: u32,
+    },
     SumGt {
         attr: &'a str,
+        threshold: u32,
+    },
+    SumCmp {
+        attr: &'a str,
+        op: CmpOp,
         threshold: u32,
     },
     Aggregate {
@@ -244,6 +260,20 @@ impl<'p, 't, const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                         cb(QueryResult::None);
                     }
                 }
+                QueryNode::FilterCmp {
+                    attr,
+                    op,
+                    threshold,
+                } => {
+                    let snap = self.table.load_snapshot(&self.guard);
+                    if let Some(arr) = snap.int_cols.get(*attr) {
+                        let col = arr.load(&self.guard);
+                        let _ = col.filter_cmp_into(*op, *threshold, &mut self.scratch_u32);
+                        cb(QueryResult::IntList(&self.scratch_u32));
+                    } else {
+                        cb(QueryResult::None);
+                    }
+                }
                 QueryNode::CountGt { attr, threshold } => {
                     let snap = self.table.load_snapshot(&self.guard);
                     if let Some(arr) = snap.int_cols.get(*attr) {
@@ -253,10 +283,36 @@ impl<'p, 't, const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                         cb(QueryResult::None);
                     }
                 }
+                QueryNode::CountCmp {
+                    attr,
+                    op,
+                    threshold,
+                } => {
+                    let snap = self.table.load_snapshot(&self.guard);
+                    if let Some(arr) = snap.int_cols.get(*attr) {
+                        let cnt = arr.load(&self.guard).count_cmp(*op, *threshold);
+                        cb(QueryResult::Count(cnt));
+                    } else {
+                        cb(QueryResult::None);
+                    }
+                }
                 QueryNode::SumGt { attr, threshold } => {
                     let snap = self.table.load_snapshot(&self.guard);
                     if let Some(arr) = snap.int_cols.get(*attr) {
                         let sum = arr.load(&self.guard).sum_gt(*threshold);
+                        cb(QueryResult::IntSum(sum));
+                    } else {
+                        cb(QueryResult::None);
+                    }
+                }
+                QueryNode::SumCmp {
+                    attr,
+                    op,
+                    threshold,
+                } => {
+                    let snap = self.table.load_snapshot(&self.guard);
+                    if let Some(arr) = snap.int_cols.get(*attr) {
+                        let sum = arr.load(&self.guard).sum_cmp(*op, *threshold);
                         cb(QueryResult::IntSum(sum));
                     } else {
                         cb(QueryResult::None);

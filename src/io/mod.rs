@@ -1,7 +1,11 @@
+pub mod columnar_snapshot;
 pub mod platform;
 pub mod storage;
 pub mod wal;
 
+pub use columnar_snapshot::{
+    ColumnKind, ColumnMeta, ColumnarSnapshotReader, ColumnarSnapshotWriter, write_entities_snapshot,
+};
 pub use platform::{FileSystem, MemoryFs};
 #[cfg(feature = "std")]
 pub use platform::StdFs;

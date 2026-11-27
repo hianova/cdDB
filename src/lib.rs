@@ -22,6 +22,8 @@ pub use cache::{CacheConfig, ColdCache, ColdCacheHandle};
 #[cfg(feature = "std")]
 pub use engine::dispatcher::CacheConfig;
 
+pub use no_std_tool::simd::CmpOp;
+
 pub use crate::core::async_signal::{CompletionFuture, CompletionSignal};
 pub use crate::core::codec::{crc32_ieee, decode_frames, encode_frame};
 pub use crate::core::column::{
@@ -32,10 +34,15 @@ pub use crate::core::commands::{
     AHashMap, Attributes, ColumnValue, EntityData, PartitionCommand, WriteCommand, new_ahash_map,
     new_ahash_map_with_capacity,
 };
+pub use crate::core::dict::{DictColumn, StringDict};
+pub use crate::core::dsl::{CddbFieldCodec, QueryParseError, parse_query};
 pub use crate::core::query::{QueryNode, QueryResult, QuerySession};
 #[cfg(feature = "std")]
 pub use crate::engine::dispatcher::{CdDBDispatcher, DbMetrics, PartitionMetrics, PartitionWriter};
 pub use crate::engine::embedded::{EmbeddedDb, entity_with_int};
+pub use crate::io::columnar_snapshot::{
+    ColumnKind, ColumnMeta, ColumnarSnapshotReader, ColumnarSnapshotWriter, write_entities_snapshot,
+};
 pub use crate::io::platform::{FileSystem, MemoryFs};
 #[cfg(feature = "std")]
 pub use crate::io::platform::StdFs;

@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use cd_db::{
-    AggregateOp, Attributes, CacheConfig, CdDBDispatcher, ColumnValue, EmbeddedDb, EntityData,
-    FileSystem, MemoryFs, MemoryWal, QueryNode, QueryResult, QuerySession, Storage, WalProvider,
-    WriteCommand, crc32_ieee, decode_frames, encode_frame, entity_with_int, new_ahash_map,
+    AggregateOp, Attributes, CacheConfig, CdDBDispatcher, CmpOp, ColumnData, ColumnKind,
+    ColumnValue, ColumnarSnapshotReader, ColumnarSnapshotWriter, DictColumn, EmbeddedDb,
+    EntityData, FileSystem, MemoryFs, MemoryWal, QueryNode, QueryParseError, QueryResult,
+    QuerySession, Storage, TableEngine, WalProvider, WriteCommand, cddb_query, cddb_table,
+    crc32_ieee, decode_frames, encode_frame, entity_with_int, new_ahash_map, parse_query,
 };
 use no_std_tool::simd::{count_gt_u32_scalar, filter_gt_u32_scalar, sum_gt_u32_scalar};
 use std::sync::{Arc, Barrier};
@@ -453,4 +455,210 @@ fn dispatcher_async_futures_commit_flush_compact_and_shutdown() {
     assert!(block_on(tx.flush_async()).is_err());
     assert!(block_on(tx.compact_async()).is_err());
     assert!(block_on(tx.commit_async(WriteCommand::Delete { entity_id: 1 })).is_err());
+}
+
+#[test]
+fn multipage_cmp_and_dict_column_neon() {
+    let rows = if cfg!(miri) { 150usize } else { 9_000usize };
+    let mut col = ColumnData::<u32>::with_capacity(rows);
+    for i in 0..rows {
+        col.set(i, ((i * 7) % 100) as u32);
+    }
+    col.clear_slot(10);
+    if !cfg!(miri) {
+        col.clear_slot(4500);
+    }
+
+    let mut out = Vec::new();
+    for op in [CmpOp::Gt, CmpOp::Ge, CmpOp::Lt, CmpOp::Le, CmpOp::Eq] {
+        let thresh = 42u32;
+        let mut exp_cnt = 0usize;
+        let mut exp_sum = 0u64;
+        let mut exp_idx = Vec::new();
+        for i in 0..rows {
+            if let Some(&v) = col.get(i)
+                && op.eval_u32(v, thresh)
+            {
+                exp_cnt += 1;
+                exp_sum += v as u64;
+                exp_idx.push(i as u32);
+            }
+        }
+        assert_eq!(col.count_cmp(op, thresh), exp_cnt);
+        assert_eq!(col.sum_cmp(op, thresh), exp_sum);
+        let written = col.filter_cmp_into(op, thresh, &mut out);
+        assert_eq!(written, exp_idx.len());
+        assert_eq!(out, exp_idx);
+    }
+
+    let mut dict_col = DictColumn::with_capacity(rows, 4);
+    let terms = ["quantum", "compiler", "cache", "causal"];
+    for i in 0..rows {
+        dict_col.push(terms[i % terms.len()]);
+    }
+    dict_col.clear_slot(3);
+    assert_eq!(dict_col.get(3), None);
+    assert_eq!(dict_col.get(4), Some("quantum"));
+    let expected_causal = (0..rows).filter(|&i| i != 3 && (i % 4) == 3).count();
+    assert_eq!(dict_col.count_eq("causal"), expected_causal);
+
+    let mut hits = Vec::new();
+    dict_col.filter_eq_into("cache", &mut hits);
+    assert!(hits.contains(&2));
+    if !cfg!(miri) {
+        assert!(hits.contains(&(4096 + 2)));
+    }
+}
+
+#[test]
+fn columnar_snapshot_projection_and_table_restore() {
+    let fs = Arc::new(MemoryFs::new());
+    let db = EmbeddedDb::<256, 16>::open_memory("snap_src", fs.clone(), false).unwrap();
+    db.insert_entity(entity_with_int(10, "ts", 202401)).unwrap();
+    db.insert_entity(entity_with_int(20, "ts", 202506)).unwrap();
+    db.insert_entity(entity_with_int(30, "ts", 202611)).unwrap();
+
+    let mut dict = DictColumn::new();
+    dict.push("wormhole");
+    dict.push("fractal");
+    dict.push("wormhole");
+
+    let mut ts_standalone = ColumnData::<u32>::new();
+    ts_standalone.push(202401);
+    ts_standalone.push(202506);
+    ts_standalone.push(202611);
+
+    let mut writer = ColumnarSnapshotWriter::new();
+    writer.add_table(db.table()).unwrap();
+    writer.add_dict_column("term_dict", &dict);
+    writer.add_u32_column("event_ts", &ts_standalone);
+    writer.write_to(&*fs, "snapshots/radar.cdcs").unwrap();
+
+    let meta = ColumnarSnapshotReader::read_directory(&*fs, "snapshots/radar.cdcs").unwrap();
+    assert!(meta.iter().any(|m| m.name == "term_dict" && m.kind == ColumnKind::Dict));
+    assert!(meta.iter().any(|m| m.name == "event_ts" && m.kind == ColumnKind::IntU32));
+
+    let loaded_ts =
+        ColumnarSnapshotReader::load_u32_column(&*fs, "snapshots/radar.cdcs", "event_ts").unwrap();
+    assert_eq!(loaded_ts.count_cmp(CmpOp::Le, 202506), 2);
+
+    let loaded_dict =
+        ColumnarSnapshotReader::load_dict_column(&*fs, "snapshots/radar.cdcs", "term_dict")
+            .unwrap();
+    assert_eq!(loaded_dict.count_eq("wormhole"), 2);
+
+    let restored_table = TableEngine::<256, 16>::new();
+    let live = ColumnarSnapshotReader::load_into_table(
+        &*fs,
+        "snapshots/radar.cdcs",
+        &restored_table,
+    )
+    .unwrap();
+    assert_eq!(live, 3);
+    assert!(restored_table.may_contain(20));
+
+    let mut part = restored_table.collector().domain().register().unwrap();
+    let mut sess = QuerySession::new(&mut part, &restored_table);
+    let mut got = None;
+    sess.execute_batch(
+        &[QueryNode::Get {
+            entity_id: 20,
+            attr: "ts",
+        }],
+        |r| got = r.as_int(),
+    );
+    assert_eq!(got, Some(202506));
+}
+
+#[test]
+fn schema_macro_query_macro_and_text_dsl() {
+    cddb_table! {
+        struct PaperEvent {
+            event_ts: u32,
+            title: String,
+            sig: Vec<u8>,
+        }
+    }
+    assert_eq!(PaperEvent::COLUMNS, &["event_ts", "title", "sig"]);
+
+    let p1 = PaperEvent {
+        event_ts: 202401,
+        title: String::from("Fracton Dipoles"),
+        sig: vec![1, 2, 3],
+    };
+    let p2 = PaperEvent {
+        event_ts: 202506,
+        title: String::from("Causal Wormholes"),
+        sig: vec![4, 5],
+    };
+    let p3 = PaperEvent {
+        event_ts: 202611,
+        title: String::from("Zero-Async Tier"),
+        sig: vec![6],
+    };
+    assert_eq!(PaperEvent::from_entity_data(&p1.to_entity_data(1)), Some(p1.clone()));
+
+    let fs = Arc::new(MemoryFs::new());
+    let db = EmbeddedDb::<256, 16>::open_memory("dsl_mem", fs, false).unwrap();
+    db.apply_batch(&[
+        p1.to_write_command(1),
+        p2.to_write_command(2),
+        p3.to_write_command(3),
+    ])
+    .unwrap();
+
+    let macro_q = cddb_query![
+        get 2 => "title",
+        count "event_ts" <= 202506,
+        sum "event_ts" == 202401,
+        filter "event_ts" >= 202506,
+        agg "event_ts" => min,
+    ];
+    let mut macro_out = Vec::new();
+    db.execute_batch(&macro_q, |res| match res {
+        QueryResult::Str(s) => macro_out.push(String::from(s)),
+        QueryResult::Count(c) => macro_out.push(format!("cnt={c}")),
+        QueryResult::IntSum(s) => macro_out.push(format!("sum={s}")),
+        QueryResult::IntList(list) => macro_out.push(format!("rows={}", list.len())),
+        QueryResult::IntMin(m) => macro_out.push(format!("min={m}")),
+        _ => {}
+    });
+    assert_eq!(
+        macro_out,
+        vec!["Causal Wormholes", "cnt=2", "sum=202401", "rows=2", "min=202401"]
+    );
+
+    let dsl_text = "
+        # Strict causal cut & title lookup
+        GET 2.title
+        COUNT event_ts <= 202506; SUM event_ts == 202401
+        FILTER event_ts >= 202506
+        AGG event_ts MIN
+    ";
+    let mut dsl_out = Vec::new();
+    db.query(dsl_text, |res| match res {
+        QueryResult::Str(s) => dsl_out.push(String::from(s)),
+        QueryResult::Count(c) => dsl_out.push(format!("cnt={c}")),
+        QueryResult::IntSum(s) => dsl_out.push(format!("sum={s}")),
+        QueryResult::IntList(list) => dsl_out.push(format!("rows={}", list.len())),
+        QueryResult::IntMin(m) => dsl_out.push(format!("min={m}")),
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(dsl_out, macro_out);
+
+    let err = parse_query("GET 1.title\nFROBULATE x").unwrap_err();
+    assert_eq!(err, QueryParseError { line: 2, message: "unknown query command" });
+
+    #[cfg(feature = "std")]
+    {
+        let mut disp = CdDBDispatcher::<256, 16>::new_memory("dsl_disp", CacheConfig::default());
+        let tx = disp.register_partition("papers").unwrap();
+        tx.send(p1.to_write_command(1)).unwrap();
+        tx.flush().unwrap();
+        let mut got = None;
+        disp.query("papers", "GET 1.title", |r| got = r.as_str().map(String::from))
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("Fracton Dipoles"));
+    }
 }

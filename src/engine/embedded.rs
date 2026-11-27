@@ -12,7 +12,9 @@ use alloc::vec::Vec;
 use crate::cache::{CacheConfig, ColdCache, ColdCacheHandle};
 use crate::core::column::TableEngine;
 use crate::core::commands::{Attributes, ColumnValue, EntityData, WriteCommand, AHashMap};
+use crate::core::dsl::{QueryParseError, parse_query};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
+use crate::io::columnar_snapshot::ColumnarSnapshotWriter;
 use crate::io::platform::FileSystem;
 use crate::io::storage::{Storage, collect_storage_ops, recover_into_table};
 use crate::io::wal::{MemoryWal, NoopWal, WalProvider};
@@ -195,6 +197,24 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             let mut sess = QuerySession::new(&mut part, &self.table);
             sess.execute_batch(nodes, cb);
         }
+    }
+
+    /// Parses and executes a `cdDB` text query string under a single QSBR critical-section pin.
+    pub fn query(
+        &self,
+        dsl: &str,
+        cb: impl FnMut(QueryResult<'_>),
+    ) -> Result<(), QueryParseError> {
+        let nodes = parse_query(dsl)?;
+        self.execute_batch(&nodes, cb);
+        Ok(())
+    }
+
+    /// Writes a CRC32-verified columnar snapshot (`CDCS`) of the current in-memory table.
+    pub fn save_columnar_snapshot(&self, fs: &dyn FileSystem, path: &str) -> Result<(), String> {
+        let mut writer = ColumnarSnapshotWriter::new();
+        writer.add_table(&self.table)?;
+        writer.write_to(fs, path)
     }
 
     /// Evicts `entity_id` from in-memory RAM columns so it remains persisted on disk (`entities.bin`).

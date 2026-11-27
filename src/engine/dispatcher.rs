@@ -23,6 +23,7 @@ pub struct CacheConfig {
 use crate::core::async_signal::{CompletionFuture, CompletionSignal};
 use crate::core::column::TableEngine;
 use crate::core::commands::{AHashMap, EntityData, PartitionCommand, WriteCommand, new_ahash_map};
+use crate::core::dsl::{QueryParseError, parse_query};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
 use crate::io::platform::{FileSystem, MemoryFs, StdFs};
 use crate::io::storage::{Storage, collect_storage_ops, recover_into_table};
@@ -450,6 +451,18 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             let mut sess = QuerySession::new(&mut part, &rt.table);
             sess.execute_batch(nodes, cb);
         }
+    }
+
+    /// Parses and executes a `cdDB` text query string against `partition` under a single QSBR pin.
+    pub fn query(
+        &self,
+        partition: &str,
+        dsl: &str,
+        cb: impl FnMut(QueryResult<'_>),
+    ) -> Result<(), QueryParseError> {
+        let nodes = parse_query(dsl)?;
+        self.execute_batch(partition, &nodes, cb);
+        Ok(())
     }
 
     /// Returns a shared handle to a partition's [`TableEngine`] for zero-overhead multi-thread reader loops.

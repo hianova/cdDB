@@ -121,6 +121,31 @@ pub struct EntityData {
 }
 
 impl EntityData {
+    /// Creates an empty [`EntityData`] record with the given `entity_id`.
+    pub fn new_empty(entity_id: usize) -> Self {
+        Self {
+            entity_id,
+            attributes: Attributes::new(),
+            attributes_int: Attributes::new(),
+            attributes_blob: Attributes::new(),
+        }
+    }
+
+    /// Inserts an integer (`u32`) attribute.
+    pub fn insert_int(&mut self, key: &str, val: u32) {
+        self.attributes_int.insert(String::from(key), val);
+    }
+
+    /// Inserts a string attribute.
+    pub fn insert_str(&mut self, key: &str, val: String) {
+        self.attributes.insert(String::from(key), val);
+    }
+
+    /// Inserts a binary blob attribute.
+    pub fn insert_blob(&mut self, key: &str, val: Vec<u8>) {
+        self.attributes_blob.insert(String::from(key), val);
+    }
+
     pub fn encode_into(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&(self.entity_id as u64).to_le_bytes());
         self.attributes.encode_to(buf, |s, out| {

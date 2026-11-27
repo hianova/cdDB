@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "std")]
 
-use cd_db::{CacheConfig, CdDBDispatcher, EmbeddedDb, QueryNode, WalMode, WriteCommand, entity_with_int};
+use cd_db::{
+    CacheConfig, CdDBDispatcher, CmpOp, ColumnData, ColumnarSnapshotReader,
+    ColumnarSnapshotWriter, DictColumn, EmbeddedDb, QueryNode, StdFs, TableEngine, WalMode,
+    WriteCommand, entity_with_int,
+};
 use core::time::Duration;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,4 +170,50 @@ fn std_dispatcher_async_commit_compact_and_reopen() {
     );
     assert_eq!(amt_5, None);
     assert_eq!(amt_25, Some(2500));
+}
+
+#[test]
+fn std_columnar_snapshot_projection_restore_and_crc_check() {
+    let dir = TempDirGuard::new("cdcs_snap");
+    let snap_path = format!("{}/radar.cdcs", dir.str_path());
+    let fs = StdFs;
+
+    let db = EmbeddedDb::<256, 16>::open(&format!("{}/db", dir.str_path()), WalMode::Sync).unwrap();
+    for id in 1..=10usize {
+        db.insert_entity(entity_with_int(id, "event_ts", 202000 + id as u32))
+            .unwrap();
+    }
+
+    let mut dict = DictColumn::new();
+    for id in 1..=10usize {
+        dict.push(if id % 2 == 0 { "topology" } else { "compiler" });
+    }
+    let mut col_ts = ColumnData::<u32>::new();
+    for id in 1..=10usize {
+        col_ts.push(202000 + id as u32);
+    }
+
+    let mut writer = ColumnarSnapshotWriter::new();
+    writer.add_table(db.table()).unwrap();
+    writer.add_u32_column("cut_ts", &col_ts);
+    writer.add_dict_column("term", &dict);
+    writer.write_to(&fs, &snap_path).unwrap();
+
+    // Selective byte-range loads without scanning unrelated columns.
+    let loaded_ts = ColumnarSnapshotReader::load_u32_column(&fs, &snap_path, "cut_ts").unwrap();
+    assert_eq!(loaded_ts.count_cmp(CmpOp::Le, 202005), 5);
+    let loaded_dict = ColumnarSnapshotReader::load_dict_column(&fs, &snap_path, "term").unwrap();
+    assert_eq!(loaded_dict.count_eq("topology"), 5);
+
+    let restored = TableEngine::<256, 16>::new();
+    assert_eq!(
+        ColumnarSnapshotReader::load_into_table(&fs, &snap_path, &restored).unwrap(),
+        10
+    );
+
+    // Corrupt header magic -> reader rejects with explicit error.
+    let mut raw = std::fs::read(&snap_path).unwrap();
+    raw[0] = b'X';
+    std::fs::write(&snap_path, &raw).unwrap();
+    assert!(ColumnarSnapshotReader::read_directory(&fs, &snap_path).is_err());
 }

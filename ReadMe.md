@@ -5,7 +5,8 @@
 `cdDB` unifies three deployment modes behind a single zero-unsafe Rust core:
 
 1. **Bare-metal `#![no_std]` + `alloc` (`wasm32` / embedded kernels)**:
-   - Paged contiguous [`ColumnData`] (`4,096` rows/page = `16 KB` L1/L2 friendly, O(page) CoW + 64-bit validity bitmaps), wait-free [`TableEngine`] (`RcuCell` + `QsbrCollector`), single-pin [`QuerySession`] batch execution, IEEE 802.3 CRC32 binary WAL frames, and [`MemoryFs`].
+   - Paged contiguous [`ColumnData`] (`4,096` rows/page = `16 KB` L1/L2 friendly, O(page) CoW + 64-bit validity bitmaps), [`DictColumn`] dictionary-compressed string columns, wait-free [`TableEngine`] (`RcuCell` + `QsbrCollector`), single-pin [`QuerySession`] batch execution over generalized `CmpOp` (`>`, `>=`, `<`, `<=`, `==`) ARM64 NEON predicates, CRC32-verified `CDCS` [`ColumnarSnapshotWriter`]/[`ColumnarSnapshotReader`] selective byte-range projection, IEEE 802.3 CRC32 WAL frames, and [`MemoryFs`].
+   - Minimalist zero-dep Schema & Query syntax: declarative [`cddb_table!`] macro, zero-allocation [`cddb_query!`] batch macro, and zero-copy [`parse_query`] text DSL.
 2. **SQLite-style Embedded File Engine (`EmbeddedDb`)**:
    - Synchronous durable `open(path, wal_mode)` with CRC32-verified `wal.log` + `entities.bin` crash recovery (including WAL storage backfill for consistent `evict_cold`), persistent `BufWriter` + lock-free Unix `pread` cold reads, atomic rename compaction, and zero-copy `Arc<EntityData>` `DualCacheFF` v3 cold-to-hot tiering (`daemon_mode = false` default).
 3. **Postgres-style Multi-Partition Engine (`CdDBDispatcher`)**:
@@ -15,8 +16,8 @@
 
 - **`#![no_std]` & `#![forbid(unsafe_code)]`** across the entire `cd_db` crate, tests, and examples.
 - Zero `tokio`, `futures`, or runtime crate bloat: async completion uses [`CompletionSignal`] + [`CompletionFuture`] (`core::future::Future` + `core::task::Waker`), working identically on `tokio`, `smol`, `embassy`, `wasm32`, or custom wakers. Reads stay strictly synchronous & wait-free so `QsbrGuard` is never held across `.await`.
-- All unsafe concurrency (`RcuCell`, `QsbrCollector`, `BoundedQueue`), ARM64 NEON predicates (`count_gt_u32`, `sum_gt_u32`, `filter_gt_u32`), and cache-line padding (`128B` on Apple Silicon / `64B` on x86_64) live exclusively inside `no_std_tool`.
-- Miri-verified (`cargo +nightly miri test --all-features --test core_and_concurrency`): **7/7 tests pass** (0 UB, 0 leaks, 0 data races).
+- All unsafe concurrency (`RcuCell`, `QsbrCollector`, `BoundedQueue`), ARM64 NEON predicates (`count_cmp_u32`, `sum_cmp_u32`, `filter_cmp_u32` across `>`, `>=`, `<`, `<=`, `==`), and cache-line padding (`128B` on Apple Silicon / `64B` on x86_64) live exclusively inside `no_std_tool`.
+- Miri-verified (`cargo +nightly miri test --all-features --test core_and_concurrency`): **10/10 tests pass** (0 UB, 0 leaks, 0 data races).
 
 ## Apple Silicon M1 Benchmark (`examples/cddb_bench.rs`, `--release`)
 
@@ -30,6 +31,7 @@
 | **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `792.0 ns/op` | **Promoted `DualCacheFF` `12.8 ns/op`** | **62.1x** (`pread` `17.4x` vs open-per-read) |
 | **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `44.02 M` / `1.76M` | **Unified (`4` threads) `42.26 M` / `1.69M`** | **P50 `322 us`**, **`0` idle wakeups/sec** |
 | **Zero-Dep Async Future (`commit_async`)** | — | **`65,797 commits/s`** | **P50 `14 us`**, **P99 `25 us` (`0` `tokio` deps)** |
+| **1.5M-Row `CDCS` Snapshot + NEON (`<=`, `==`)** | — | **save `112.6 ms` / load `103.1 ms`** | **NEON `<=` `0.105 ms` (`57.04 GB/s`)**, **Dict `==` `0.083 ms`** |
 
 ## Quick Start
 
@@ -67,6 +69,29 @@ users.flush().unwrap();
 db.execute_batch("users", &[QueryNode::Get { entity_id: 1, attr: "xp" }], |res| {
     assert_eq!(res.as_int(), Some(99));
 });
+```
+
+### Schema & Query Syntax (`cddb_table!`, `cddb_query!`, `parse_query`) + Columnar Projection
+
+```rust
+use cd_db::{cddb_table, cddb_query, CmpOp, ColumnarSnapshotReader, ColumnarSnapshotWriter, StdFs};
+
+cddb_table! {
+    struct WorkEvent { event_ts: u32, title: String }
+}
+
+let q = cddb_query![
+    get 1 => "title",
+    count "event_ts" <= 20260501,
+    filter "event_ts" >= 20250101,
+    agg "event_ts" => min,
+];
+db.execute_batch(&q, |res| { /* ... */ });
+db.query("GET 1.title; COUNT event_ts <= 20260501", |res| { /* ... */ }).unwrap();
+
+// Selective single-column byte-range load without scanning unrelated columns:
+let ts_col = ColumnarSnapshotReader::load_u32_column(&StdFs, "./radar.cdcs", "event_ts").unwrap();
+let cut_hits = ts_col.count_cmp(CmpOp::Le, 20260501);
 ```
 
 ## Verification Gates

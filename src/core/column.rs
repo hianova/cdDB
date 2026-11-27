@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use no_std_tool::collections::SimpleBloom;
-use no_std_tool::simd::{count_gt_u32, filter_gt_u32, sum_gt_u32};
+use no_std_tool::simd::{CmpOp, count_cmp_u32, filter_cmp_u32, sum_cmp_u32};
 use no_std_tool::sync::SpinMutex;
 use no_std_tool::{QsbrCollector, QsbrGuard, RcuCell};
 
@@ -145,6 +145,10 @@ impl<T: Default + Clone> ColumnData<T> {
         }
     }
 
+    pub fn from_pages(pages: Vec<Arc<ColumnPage<T>>>, len: usize) -> Self {
+        Self { pages, len }
+    }
+
     pub fn with_capacity(rows: usize) -> Self {
         let num_pages = rows.div_ceil(COLUMN_PAGE_ROWS);
         let mut pages = Vec::with_capacity(num_pages);
@@ -256,44 +260,115 @@ impl<T: Default + Clone> ColumnData<T> {
 }
 
 impl ColumnData<u32> {
-    /// Vectorized count of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
+    /// Vectorized count of valid elements satisfying `col[i] <op> threshold` (ARM64 NEON / scalar).
     #[inline]
-    pub fn count_gt(&self, threshold: u32) -> usize {
+    pub fn count_cmp(&self, op: CmpOp, threshold: u32) -> usize {
         let mut total = 0usize;
         for page in &self.pages {
             if !page.is_empty() {
-                total += count_gt_u32(&page.data, &page.valid, threshold);
+                total += count_cmp_u32(&page.data, &page.valid, op, threshold);
             }
         }
         total
+    }
+
+    /// Vectorized sum of valid elements satisfying `col[i] <op> threshold` (ARM64 NEON / scalar).
+    #[inline]
+    pub fn sum_cmp(&self, op: CmpOp, threshold: u32) -> u64 {
+        let mut total = 0u64;
+        for page in &self.pages {
+            if !page.is_empty() {
+                total += sum_cmp_u32(&page.data, &page.valid, op, threshold);
+            }
+        }
+        total
+    }
+
+    /// Vectorized extraction of matching global row indices satisfying `col[i] <op> threshold` into `out`.
+    #[inline]
+    pub fn filter_cmp_into(&self, op: CmpOp, threshold: u32, out: &mut Vec<u32>) -> usize {
+        if out.len() < self.len {
+            out.resize(self.len, 0);
+        }
+        let mut written = 0usize;
+        for (page_idx, page) in self.pages.iter().enumerate() {
+            if !page.is_empty() {
+                let page_written =
+                    filter_cmp_u32(&page.data, &page.valid, op, threshold, &mut out[written..]);
+                if page_idx > 0 && page_written > 0 {
+                    let base = (page_idx * COLUMN_PAGE_ROWS) as u32;
+                    for slot in &mut out[written..written + page_written] {
+                        *slot += base;
+                    }
+                }
+                written += page_written;
+            }
+        }
+        out.truncate(written);
+        written
+    }
+
+    /// Vectorized count of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
+    #[inline]
+    pub fn count_gt(&self, threshold: u32) -> usize {
+        self.count_cmp(CmpOp::Gt, threshold)
     }
 
     /// Vectorized sum of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
     #[inline]
     pub fn sum_gt(&self, threshold: u32) -> u64 {
-        let mut total = 0u64;
-        for page in &self.pages {
-            if !page.is_empty() {
-                total += sum_gt_u32(&page.data, &page.valid, threshold);
-            }
-        }
-        total
+        self.sum_cmp(CmpOp::Gt, threshold)
     }
 
-    /// Vectorized extraction of valid elements strictly greater than `threshold` into `out`.
+    /// Vectorized extraction of valid row indices strictly greater than `threshold` into `out`.
     #[inline]
     pub fn filter_gt_into(&self, threshold: u32, out: &mut Vec<u32>) -> usize {
-        if out.len() < self.len {
-            out.resize(self.len, 0);
-        }
-        let mut written = 0usize;
+        self.filter_cmp_into(CmpOp::Gt, threshold, out)
+    }
+
+    pub(crate) fn encode_u32_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.len as u64).to_le_bytes());
+        out.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
         for page in &self.pages {
-            if !page.is_empty() {
-                written += filter_gt_u32(&page.data, &page.valid, threshold, &mut out[written..]);
+            out.extend_from_slice(&(page.data.len() as u32).to_le_bytes());
+            for &v in &page.data {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&(page.valid.len() as u32).to_le_bytes());
+            for &w in &page.valid {
+                out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        out.truncate(written);
-        written
+    }
+
+    pub(crate) fn decode_u32_from(buf: &[u8], pos: &mut usize) -> Option<Self> {
+        use crate::core::codec::{read_u32, read_u64};
+        let len = read_u64(buf, pos)? as usize;
+        let num_pages = read_u32(buf, pos)? as usize;
+        if num_pages > buf.len().saturating_sub(*pos) {
+            return None;
+        }
+        let mut pages = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            let data_len = read_u32(buf, pos)? as usize;
+            if data_len.saturating_mul(4) > buf.len().saturating_sub(*pos) {
+                return None;
+            }
+            let mut data = Vec::with_capacity(data_len);
+            for _ in 0..data_len {
+                data.push(read_u32(buf, pos)?);
+            }
+            let valid_len = read_u32(buf, pos)? as usize;
+            if valid_len.saturating_mul(8) > buf.len().saturating_sub(*pos) {
+                return None;
+            }
+            let mut valid = Vec::with_capacity(valid_len);
+            for _ in 0..valid_len {
+                valid.push(read_u64(buf, pos)?);
+            }
+            pages.push(Arc::new(ColumnPage { data, valid }));
+        }
+        Some(Self::from_pages(pages, len))
     }
 
     /// Computes numeric aggregations across pages respecting packed validity bitmaps.
@@ -717,6 +792,23 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             attributes_int: attrs_int,
             attributes_blob: attrs_blob,
         })
+    }
+
+    /// Atomically replaces the entire table state from a pre-built snapshot (used by columnar restore).
+    pub fn replace_snapshot(&self, next: TableSnapshot<MAX_THREADS>) -> Result<(), &'static str> {
+        let mut guard = self
+            .writer_lock
+            .lock()
+            .map_err(|_| "writer lock poisoned")?;
+        self.bloom.clear();
+        for &eid in next.entity_to_row.keys() {
+            self.bloom.insert(&eid);
+        }
+        *guard = next.clone();
+        self.snapshot.swap(next, &self.collector);
+        drop(guard);
+        let _ = self.collector.collect();
+        Ok(())
     }
 
     /// Advances QSBR epochs and reclaims retired column snapshots.
