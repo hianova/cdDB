@@ -21,29 +21,38 @@ fn bench_neon_columnar() {
         rng ^= rng >> 7;
         rng ^= rng << 17;
         let v = (rng % 1000) as u32;
-        col.data.push(v);
         if i % 8 != 0 {
-            col.set_valid(i, true);
+            col.set(i, v);
+        } else {
+            col.set(i, v);
+            col.clear_slot(i);
         }
     }
     let thresh = 500;
 
+    let scalar_count_all = |c: &ColumnData<u32>| -> usize {
+        c.pages()
+            .iter()
+            .map(|p| count_gt_u32_scalar(&p.data, &p.valid, thresh))
+            .sum()
+    };
+    let scalar_sum_all = |c: &ColumnData<u32>| -> u64 {
+        c.pages()
+            .iter()
+            .map(|p| sum_gt_u32_scalar(&p.data, &p.valid, thresh))
+            .sum()
+    };
+
     // Warmup & verify parity
-    assert_eq!(
-        col.count_gt(thresh),
-        count_gt_u32_scalar(&col.data, &col.valid, thresh)
-    );
-    assert_eq!(
-        col.sum_gt(thresh),
-        sum_gt_u32_scalar(&col.data, &col.valid, thresh)
-    );
+    assert_eq!(col.count_gt(thresh), scalar_count_all(&col));
+    assert_eq!(col.sum_gt(thresh), scalar_sum_all(&col));
 
     let iters = 20usize;
     let t0 = Instant::now();
     let mut scalar_sink = 0u64;
     for _ in 0..iters {
-        scalar_sink ^= count_gt_u32_scalar(&col.data, &col.valid, thresh) as u64;
-        scalar_sink ^= sum_gt_u32_scalar(&col.data, &col.valid, thresh);
+        scalar_sink ^= scalar_count_all(&col) as u64;
+        scalar_sink ^= scalar_sum_all(&col);
     }
     let scalar_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
@@ -63,13 +72,16 @@ fn bench_neon_columnar() {
     }
     let filter_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
-    let mut scalar_out = vec![0u32; N];
-    let sw = filter_gt_u32_scalar(&col.data, &col.valid, thresh, &mut scalar_out);
+    let mut scalar_out = vec![0u32; 4096];
+    let mut sw = 0usize;
+    for p in col.pages() {
+        sw += filter_gt_u32_scalar(&p.data, &p.valid, thresh, &mut scalar_out);
+    }
     assert_eq!(out_buf.len(), sw);
 
     let gb = ((N * 4) as f64 * 2.0) / 1e9;
     println!(
-        "[Bench 1] DOD Columnar Scan (4M u32, 2 passes): Scalar={scalar_ms:.3} ms | NEON={neon_ms:.3} ms ({:.2} GB/s, {:.2}x) | NEON filter_gt={filter_ms:.3} ms",
+        "[Bench 1] DOD Paged NEON Scan (4M u32, 2 passes): Scalar={scalar_ms:.3} ms | NEON={neon_ms:.3} ms ({:.2} GB/s, {:.2}x) | NEON filter_gt={filter_ms:.3} ms",
         gb / (neon_ms / 1e3),
         scalar_ms / neon_ms,
     );
@@ -346,10 +358,39 @@ fn bench_daemon_cluster_ablation() {
     let _ = std::fs::remove_dir_all(&tmp_base);
 }
 
+fn bench_paged_1m_cow() {
+    const ROWS: usize = 1_000_000;
+    let mut col = ColumnData::<u32>::with_capacity(ROWS);
+    for i in 0..ROWS {
+        col.push((i as u32).wrapping_mul(3));
+    }
+    let pages_before: Vec<_> = col.pages().to_vec();
+    let total_pages = pages_before.len();
+
+    let t0 = Instant::now();
+    let mut cur = col;
+    for step in 0..200usize {
+        // Clone column snapshot (Arc bump over 245 pages) & CoW-mutate 1 row on page 0.
+        let mut next = cur.clone();
+        next.set(step, step as u32 + 100);
+        cur = next;
+    }
+    let us_per_update = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
+    let shared_pages = pages_before
+        .iter()
+        .zip(cur.pages().iter())
+        .filter(|(a, b)| Arc::ptr_eq(a, b))
+        .count();
+    println!(
+        "[Bench 6] 1M-Row Paged Column CoW Update ({total_pages} pages x 4096): {us_per_update:.2} us/update | shared_untouched_pages={shared_pages}/{total_pages}"
+    );
+}
+
 fn main() {
     println!("=== cdDB v3 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
     bench_neon_columnar();
     bench_rcu_batch_queries();
     bench_cold_vs_dualcache_and_wal();
     bench_daemon_cluster_ablation();
+    bench_paged_1m_cow();
 }

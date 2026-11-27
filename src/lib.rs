@@ -24,7 +24,8 @@ pub use engine::dispatcher::CacheConfig;
 
 pub use crate::core::codec::{crc32_ieee, decode_frames, encode_frame};
 pub use crate::core::column::{
-    AggregateOp, AggregateOutput, ColumnArray, ColumnData, TableEngine, TableSnapshot,
+    AggregateOp, AggregateOutput, COLUMN_PAGE_ROWS, ColumnArray, ColumnData, ColumnPage,
+    TableEngine, TableSnapshot,
 };
 pub use crate::core::commands::{
     AHashMap, Attributes, ColumnValue, EntityData, PartitionCommand, WriteCommand, new_ahash_map,

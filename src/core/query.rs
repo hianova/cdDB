@@ -200,27 +200,33 @@ impl<'p, 't, const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                     if let Some(arr) = snap.int_cols.get(*attr) {
                         let col = arr.load(&self.guard);
                         self.scratch_u32.clear();
-                        for (idx, val) in col.data.iter().enumerate() {
-                            if col.is_valid(idx) {
-                                self.scratch_u32.push(*val);
+                        for page in col.pages() {
+                            for (idx, val) in page.data.iter().enumerate() {
+                                if page.is_valid(idx) {
+                                    self.scratch_u32.push(*val);
+                                }
                             }
                         }
                         cb(QueryResult::IntList(&self.scratch_u32));
                     } else if let Some(arr) = snap.str_cols.get(*attr) {
                         let col = arr.load(&self.guard);
                         let mut out = Vec::new();
-                        for (idx, val) in col.data.iter().enumerate() {
-                            if col.is_valid(idx) {
-                                out.push(val.as_str());
+                        for page in col.pages() {
+                            for (idx, val) in page.data.iter().enumerate() {
+                                if page.is_valid(idx) {
+                                    out.push(val.as_str());
+                                }
                             }
                         }
                         cb(QueryResult::StrList(out));
                     } else if let Some(arr) = snap.blob_cols.get(*attr) {
                         let col = arr.load(&self.guard);
                         let mut out = Vec::new();
-                        for (idx, val) in col.data.iter().enumerate() {
-                            if col.is_valid(idx) {
-                                out.push(val.as_slice());
+                        for page in col.pages() {
+                            for (idx, val) in page.data.iter().enumerate() {
+                                if page.is_valid(idx) {
+                                    out.push(val.as_slice());
+                                }
                             }
                         }
                         cb(QueryResult::BlobList(out));

@@ -133,22 +133,22 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         self.apply_batch(&[WriteCommand::Delete { entity_id }])
     }
 
-    /// Reads one entity via RAM RCU first, falling back to `DualCacheFF` -> cold `Storage`.
+    /// Reads one entity via RAM RCU first, falling back to zero-copy `DualCacheFF` -> cold `Storage`.
     #[cfg(feature = "dualcache-ff")]
     pub fn get_entity_tiered(
         &self,
         entity_id: usize,
         cache_handle: &ColdCacheHandle<MAX_THREADS>,
-    ) -> Option<EntityData> {
+    ) -> Option<Arc<EntityData>> {
         if let Some(in_ram) = self.table.snapshot_entity(entity_id) {
-            return Some(in_ram);
+            return Some(Arc::new(in_ram));
         }
         if let Some(cached) = self.cold_cache.get(self.partition_id, entity_id, cache_handle) {
             return Some(cached);
         }
-        let disk_entity = self.storage.read_entity(entity_id)?;
+        let disk_entity = Arc::new(self.storage.read_entity(entity_id)?);
         self.cold_cache
-            .insert(self.partition_id, disk_entity.clone(), cache_handle);
+            .insert(self.partition_id, Arc::clone(&disk_entity), cache_handle);
         Some(disk_entity)
     }
 

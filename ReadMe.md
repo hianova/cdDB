@@ -5,9 +5,9 @@
 `cdDB` unifies three deployment modes behind a single zero-unsafe Rust core:
 
 1. **Bare-metal `#![no_std]` + `alloc` (`wasm32` / embedded kernels)**:
-   - Contiguous [`ColumnData`] + packed 64-bit validity bitmaps, wait-free [`TableEngine`] (`RcuCell` + `QsbrCollector`), single-pin [`QuerySession`] batch execution, IEEE 802.3 CRC32 binary WAL frames, and [`MemoryFs`].
+   - Paged contiguous [`ColumnData`] (`4,096` rows/page = `16 KB` L1/L2 friendly, O(page) CoW + 64-bit validity bitmaps), wait-free [`TableEngine`] (`RcuCell` + `QsbrCollector`), single-pin [`QuerySession`] batch execution, IEEE 802.3 CRC32 binary WAL frames, and [`MemoryFs`].
 2. **SQLite-style Embedded File Engine (`EmbeddedDb`)**:
-   - Synchronous durable `open(path, wal_mode)` with CRC32-verified `wal.log` + `entities.bin` crash recovery, tombstone compaction, atomic rename checkpointing, and `DualCacheFF` v3 cold-to-hot tiering.
+   - Synchronous durable `open(path, wal_mode)` with CRC32-verified `wal.log` + `entities.bin` crash recovery (including WAL storage backfill for consistent `evict_cold`), persistent `BufWriter` + lock-free Unix `pread` cold reads, atomic rename compaction, and zero-copy `Arc<EntityData>` `DualCacheFF` v3 cold-to-hot tiering (`daemon_mode = false` default).
 3. **Postgres-style Multi-Partition Engine (`CdDBDispatcher`)**:
    - Named partitions backed by dedicated writer threads over lock-free `BoundedQueue` channels with group-commit batching, wait-free concurrent batch reads under a single QSBR pin, shared `DualCacheFF` v3 hot cache, and strict RAII `.join()` shutdown.
 
@@ -21,12 +21,13 @@
 
 | Benchmark | Baseline | `cdDB` v3 (`#![forbid(unsafe_code)]`) | Notes |
 |---|---:|---:|---|
-| **DOD Columnar Scan (4M `u32`, 2 passes)** | Scalar `5.399 ms` | **NEON `1.817 ms` (`17.61 GB/s`)** | **2.97x** speedup (`filter_gt`: `8.660 ms`) |
-| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `71.87 M QPS` | **`64.20 M QPS`** | 0.89x |
-| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `14.06 M QPS` | **`237.89 M QPS`** | **16.92x** faster (scales linearly) |
-| **Embedded WAL Throughput** | `Sync` `250 ops/s` | **`AsyncGroupCommit` `19,096 ops/s`** | **76.2x** group-commit speedup |
-| **Cold Disk vs `DualCacheFF` Tiering** | `entities.bin` `13,753.0 ns/op` | **Promoted `DualCacheFF` `58.9 ns/op`** | **233.6x** faster hot access |
-| **4-Partition Daemon Ablation (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `31.48 M QPS` / `1.26M ops/s` | **Unified (`4` threads) `33.50 M QPS` / `1.34M ops/s`** | **`+6.4%`** reads & writes, **`0` idle wakeups/sec** |
+| **DOD Paged NEON Scan (4M `u32`, 2 passes)** | Scalar `4.866 ms` | **NEON `1.827 ms` (`17.51 GB/s`)** | **2.66x** speedup (`filter_gt`: `8.655 ms`) |
+| **1M-Row Paged CoW Update (`245` pages)** | Full-column clone | **`1.29 us/update`** | **`244/245` pages shared via `Arc` CoW** |
+| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `64.73 M QPS` | **`57.75 M QPS`** | 0.89x |
+| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `13.93 M QPS` | **`222.27 M QPS`** | **15.95x** faster (scales linearly) |
+| **Embedded WAL Throughput** | `Sync` `265 ops/s` | **`AsyncGroupCommit` `43,355 ops/s`** | **163.8x** (`BufWriter` + persistent handle) |
+| **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `792.0 ns/op` | **Promoted `DualCacheFF` `12.8 ns/op`** | **62.1x** (`pread` `17.4x` vs open-per-read) |
+| **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `44.02 M` / `1.76M` | **Unified (`4` threads) `42.26 M` / `1.69M`** | **P50 `322 us`**, **`0` idle wakeups/sec** |
 
 ## Quick Start
 

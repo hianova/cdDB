@@ -122,15 +122,29 @@ fn embedded_table_dod_neon_and_query_batch() {
     assert_eq!(got_range, vec![3, 9, 12]);
     assert_eq!(got_agg_count, n - 2);
 
-    // Verify exact parity with scalar reference on raw ColumnData.
+    // Verify exact parity with scalar reference across all pages in ColumnData.
     let guard = part.pin();
     let snap = db.table().load_snapshot(&guard);
     let col = snap.int_cols.get("score").unwrap().load(&guard);
-    assert_eq!(got_count, count_gt_u32_scalar(&col.data, &col.valid, 100));
-    assert_eq!(got_sum, sum_gt_u32_scalar(&col.data, &col.valid, 100));
-    let mut expected_filter = vec![0u32; col.len()];
-    let w = filter_gt_u32_scalar(&col.data, &col.valid, 180, &mut expected_filter);
-    expected_filter.truncate(w);
+    let expected_cnt: usize = col
+        .pages()
+        .iter()
+        .map(|p| count_gt_u32_scalar(&p.data, &p.valid, 100))
+        .sum();
+    let expected_sum: u64 = col
+        .pages()
+        .iter()
+        .map(|p| sum_gt_u32_scalar(&p.data, &p.valid, 100))
+        .sum();
+    assert_eq!(got_count, expected_cnt);
+    assert_eq!(got_sum, expected_sum);
+
+    let mut expected_filter = Vec::new();
+    let mut page_buf = vec![0u32; 4096];
+    for p in col.pages() {
+        let w = filter_gt_u32_scalar(&p.data, &p.valid, 180, &mut page_buf);
+        expected_filter.extend_from_slice(&page_buf[..w]);
+    }
     assert_eq!(got_filter, expected_filter);
 }
 
@@ -282,4 +296,45 @@ fn dispatcher_multi_partition_concurrent_readers_writers() {
 
     let metrics = db.metrics();
     assert_eq!(metrics.partitions.len(), 2);
+}
+
+#[test]
+fn paged_column_cow_shares_untouched_pages() {
+    let mut col = cd_db::ColumnData::<u32>::new();
+    col.set(0, 10);
+    col.set(cd_db::COLUMN_PAGE_ROWS, 20);
+    assert_eq!(col.pages().len(), 2);
+
+    let before_p0 = Arc::clone(&col.pages()[0]);
+    let before_p1 = Arc::clone(&col.pages()[1]);
+
+    // Mutate only page 1 -> page 0 Arc pointer MUST stay untouched!
+    col.set(cd_db::COLUMN_PAGE_ROWS + 5, 99);
+    assert!(Arc::ptr_eq(&before_p0, &col.pages()[0]));
+    assert!(!Arc::ptr_eq(&before_p1, &col.pages()[1]));
+    assert_eq!(col.get(0), Some(&10));
+    assert_eq!(col.get(cd_db::COLUMN_PAGE_ROWS + 5), Some(&99));
+}
+
+#[test]
+fn wal_crash_recovery_backfills_storage_for_cold_evict() {
+    let fs = Arc::new(MemoryFs::new());
+    // Simulate a crash where WAL appended committed writes, but Storage was empty.
+    {
+        let wal = MemoryWal::new("crash_backfill/wal.log".to_string(), fs.clone());
+        let cmd1 = WriteCommand::Insert(entity_with_int(77, "hp", 770));
+        let cmd2 = WriteCommand::Insert(entity_with_int(88, "hp", 880));
+        wal.append_batch(&[&cmd1, &cmd2]).unwrap();
+    }
+
+    // Reopen EmbeddedDb -> WAL recovery must backfill Storage and truncate WAL.
+    let reopened = EmbeddedDb::<256, 16>::open_memory("crash_backfill", fs.clone(), true).unwrap();
+    assert_eq!(reopened.get_int(77, "hp"), Some(770));
+    assert_eq!(reopened.get_int(88, "hp"), Some(880));
+
+    // Immediate cold eviction must still find entity 77 on Storage (`entities.bin`)!
+    assert!(reopened.evict_cold(77).unwrap());
+    assert_eq!(reopened.get_int(77, "hp"), None);
+    let from_disk = reopened.get_entity(77).unwrap();
+    assert_eq!(from_disk.attributes_int.get("hp").copied(), Some(770));
 }

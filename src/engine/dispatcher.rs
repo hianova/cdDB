@@ -364,24 +364,24 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         rt.table.evict_from_memory(entity_id).map_err(String::from)
     }
 
-    /// Reads an entity with `DualCacheFF` cold promotion across partitions.
+    /// Reads an entity with `DualCacheFF` zero-copy `Arc<EntityData>` cold promotion across partitions.
     #[cfg(feature = "dualcache-ff")]
     pub fn get_entity_tiered(
         &self,
         partition: &str,
         entity_id: usize,
         cache_handle: &ColdCacheHandle<MAX_THREADS>,
-    ) -> Option<EntityData> {
+    ) -> Option<Arc<EntityData>> {
         let rt = self.partitions.get(partition)?;
         if let Some(e) = rt.table.snapshot_entity(entity_id) {
-            return Some(e);
+            return Some(Arc::new(e));
         }
         if let Some(cached) = self.cold_cache.get(rt.partition_id, entity_id, cache_handle) {
             return Some(cached);
         }
-        let disk = rt.storage.read_entity(entity_id)?;
+        let disk = Arc::new(rt.storage.read_entity(entity_id)?);
         self.cold_cache
-            .insert(rt.partition_id, disk.clone(), cache_handle);
+            .insert(rt.partition_id, Arc::clone(&disk), cache_handle);
         Some(disk)
     }
 

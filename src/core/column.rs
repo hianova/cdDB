@@ -1,5 +1,5 @@
-//! Data-Oriented Design (DOD) contiguous columnar arrays with validity bitmaps,
-//! RCU snapshot publishing, and NEON/scalar vectorized predicates from `no_std_tool`.
+//! Data-Oriented Design (DOD) paged contiguous columnar arrays (`4096` rows/page) with
+//! validity bitmaps, O(page) Copy-on-Write RCU snapshots, and NEON/scalar predicates.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -9,9 +9,10 @@ use no_std_tool::simd::{count_gt_u32, filter_gt_u32, sum_gt_u32};
 use no_std_tool::sync::SpinMutex;
 use no_std_tool::{QsbrCollector, QsbrGuard, RcuCell};
 
-use crate::core::commands::{
-    AHashMap, EntityData, WriteCommand, new_ahash_map,
-};
+use crate::core::commands::{AHashMap, EntityData, WriteCommand, new_ahash_map};
+
+/// Fixed row count per column page (`4096` × `u32` = `16 KB`, fitting M1 L1D/L2).
+pub const COLUMN_PAGE_ROWS: usize = 4096;
 
 /// Aggregation functions supported on numeric `u32` columns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -33,20 +34,20 @@ pub enum AggregateOutput {
     Count(usize),
 }
 
-/// Contiguous column vector paired with a packed 64-bit-word validity bitmap.
+/// One contiguous page of up to [`COLUMN_PAGE_ROWS`] values paired with a packed 64-bit validity bitmap.
 #[derive(Clone, Debug)]
-pub struct ColumnData<T> {
+pub struct ColumnPage<T> {
     pub data: Vec<T>,
     pub valid: Vec<u64>,
 }
 
-impl<T: Default + Clone> Default for ColumnData<T> {
+impl<T: Default + Clone> Default for ColumnPage<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Default + Clone> ColumnData<T> {
+impl<T: Default + Clone> ColumnPage<T> {
     pub fn new() -> Self {
         Self {
             data: Vec::new(),
@@ -114,26 +115,140 @@ impl<T: Default + Clone> ColumnData<T> {
     }
 
     #[inline]
-    pub fn push(&mut self, val: T) {
-        let idx = self.data.len();
-        self.data.push(val);
-        self.set_valid(idx, true);
-    }
-
-    #[inline]
     pub fn clear_slot(&mut self, idx: usize) {
         if idx < self.data.len() {
             self.data[idx] = T::default();
         }
         self.set_valid(idx, false);
     }
+}
 
-    /// Collects all valid elements in row order.
+/// Paged columnar storage enabling O(16 KB page) Copy-on-Write updates across RCU snapshots
+/// while preserving contiguous per-page memory for vectorized NEON scans.
+#[derive(Clone, Debug)]
+pub struct ColumnData<T> {
+    pages: Vec<Arc<ColumnPage<T>>>,
+    len: usize,
+}
+
+impl<T: Default + Clone> Default for ColumnData<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Default + Clone> ColumnData<T> {
+    pub fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+        }
+    }
+
+    pub fn with_capacity(rows: usize) -> Self {
+        let num_pages = rows.div_ceil(COLUMN_PAGE_ROWS);
+        let mut pages = Vec::with_capacity(num_pages);
+        for p in 0..num_pages {
+            let page_rows = if p + 1 == num_pages && !rows.is_multiple_of(COLUMN_PAGE_ROWS) {
+                rows % COLUMN_PAGE_ROWS
+            } else {
+                COLUMN_PAGE_ROWS
+            };
+            pages.push(Arc::new(ColumnPage::with_capacity(page_rows)));
+        }
+        Self { pages, len: 0 }
+    }
+
+    #[inline(always)]
+    pub fn pages(&self) -> &[Arc<ColumnPage<T>>] {
+        &self.pages
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn is_valid(&self, idx: usize) -> bool {
+        let page_idx = idx / COLUMN_PAGE_ROWS;
+        let offset = idx % COLUMN_PAGE_ROWS;
+        self.pages
+            .get(page_idx)
+            .is_some_and(|p| p.is_valid(offset))
+    }
+
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> Option<&T> {
+        let page_idx = idx / COLUMN_PAGE_ROWS;
+        let offset = idx % COLUMN_PAGE_ROWS;
+        self.pages.get(page_idx).and_then(|p| p.get(offset))
+    }
+
+    #[inline]
+    pub fn set_valid(&mut self, idx: usize, is_valid: bool) {
+        let page_idx = idx / COLUMN_PAGE_ROWS;
+        let offset = idx % COLUMN_PAGE_ROWS;
+        if page_idx >= self.pages.len() {
+            if !is_valid {
+                return;
+            }
+            while self.pages.len() <= page_idx {
+                self.pages.push(Arc::new(ColumnPage::new()));
+            }
+        }
+        let page = Arc::make_mut(&mut self.pages[page_idx]);
+        if offset >= page.data.len() {
+            page.data.resize(offset + 1, T::default());
+        }
+        page.set_valid(offset, is_valid);
+        if is_valid && idx + 1 > self.len {
+            self.len = idx + 1;
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize, val: T) {
+        let page_idx = idx / COLUMN_PAGE_ROWS;
+        let offset = idx % COLUMN_PAGE_ROWS;
+        while self.pages.len() <= page_idx {
+            self.pages.push(Arc::new(ColumnPage::new()));
+        }
+        let page = Arc::make_mut(&mut self.pages[page_idx]);
+        page.set(offset, val);
+        if idx + 1 > self.len {
+            self.len = idx + 1;
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: T) {
+        let idx = self.len;
+        self.set(idx, val);
+    }
+
+    #[inline]
+    pub fn clear_slot(&mut self, idx: usize) {
+        if self.is_valid(idx) {
+            let page_idx = idx / COLUMN_PAGE_ROWS;
+            let offset = idx % COLUMN_PAGE_ROWS;
+            Arc::make_mut(&mut self.pages[page_idx]).clear_slot(offset);
+        }
+    }
+
+    /// Collects all valid elements across pages in row order.
     pub fn collect_valid(&self) -> Vec<T> {
         let mut out = Vec::new();
-        for (idx, val) in self.data.iter().enumerate() {
-            if self.is_valid(idx) {
-                out.push(val.clone());
+        for page in &self.pages {
+            for (idx, val) in page.data.iter().enumerate() {
+                if page.is_valid(idx) {
+                    out.push(val.clone());
+                }
             }
         }
         out
@@ -144,62 +259,81 @@ impl ColumnData<u32> {
     /// Vectorized count of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
     #[inline]
     pub fn count_gt(&self, threshold: u32) -> usize {
-        count_gt_u32(&self.data, &self.valid, threshold)
+        let mut total = 0usize;
+        for page in &self.pages {
+            if !page.is_empty() {
+                total += count_gt_u32(&page.data, &page.valid, threshold);
+            }
+        }
+        total
     }
 
     /// Vectorized sum of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
     #[inline]
     pub fn sum_gt(&self, threshold: u32) -> u64 {
-        sum_gt_u32(&self.data, &self.valid, threshold)
+        let mut total = 0u64;
+        for page in &self.pages {
+            if !page.is_empty() {
+                total += sum_gt_u32(&page.data, &page.valid, threshold);
+            }
+        }
+        total
     }
 
     /// Vectorized extraction of valid elements strictly greater than `threshold` into `out`.
     #[inline]
     pub fn filter_gt_into(&self, threshold: u32, out: &mut Vec<u32>) -> usize {
-        if out.len() < self.data.len() {
-            out.resize(self.data.len(), 0);
+        if out.len() < self.len {
+            out.resize(self.len, 0);
         }
-        let written = filter_gt_u32(&self.data, &self.valid, threshold, out);
+        let mut written = 0usize;
+        for page in &self.pages {
+            if !page.is_empty() {
+                written += filter_gt_u32(&page.data, &page.valid, threshold, &mut out[written..]);
+            }
+        }
         out.truncate(written);
         written
     }
 
-    /// Computes numeric aggregations respecting the packed validity bitmap.
+    /// Computes numeric aggregations across pages respecting packed validity bitmaps.
     pub fn aggregate(&self, op: AggregateOp) -> Option<AggregateOutput> {
         let mut count = 0usize;
         let mut sum = 0u64;
         let mut min_v = u32::MAX;
         let mut max_v = u32::MIN;
 
-        let len = self.data.len();
-        let full_words = len >> 6;
-        for w in 0..full_words {
-            let mut mask = self.valid.get(w).copied().unwrap_or(0);
-            let base = w << 6;
-            while mask != 0 {
-                let tz = mask.trailing_zeros() as usize;
-                let v = self.data[base + tz];
-                count += 1;
-                sum += v as u64;
-                if v < min_v {
-                    min_v = v;
+        for page in &self.pages {
+            let plen = page.data.len();
+            let full_words = plen >> 6;
+            for w in 0..full_words {
+                let mut mask = page.valid.get(w).copied().unwrap_or(0);
+                let base = w << 6;
+                while mask != 0 {
+                    let tz = mask.trailing_zeros() as usize;
+                    let v = page.data[base + tz];
+                    count += 1;
+                    sum += v as u64;
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                    mask &= mask - 1;
                 }
-                if v > max_v {
-                    max_v = v;
-                }
-                mask &= mask - 1;
             }
-        }
-        for idx in (full_words << 6)..len {
-            if self.is_valid(idx) {
-                let v = self.data[idx];
-                count += 1;
-                sum += v as u64;
-                if v < min_v {
-                    min_v = v;
-                }
-                if v > max_v {
-                    max_v = v;
+            for idx in (full_words << 6)..plen {
+                if page.is_valid(idx) {
+                    let v = page.data[idx];
+                    count += 1;
+                    sum += v as u64;
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
                 }
             }
         }
@@ -217,7 +351,7 @@ impl ColumnData<u32> {
     }
 }
 
-/// Wait-free RCU wrapper over a single mutable [`ColumnData<T>`].
+/// Wait-free RCU wrapper over a single paged [`ColumnData<T>`].
 pub struct ColumnArray<T: Default + Clone + Send + Sync + 'static, const MAX_THREADS: usize> {
     rcu: RcuCell<ColumnData<T>, MAX_THREADS>,
 }
