@@ -11,25 +11,54 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: cdDB
+      - uses: actions/checkout@v4
+        with:
+          repository: hianova/no_std_tool
+          ref: master
+          path: no_std_tool
+      - uses: actions/checkout@v4
+        with:
+          repository: hianova/DualCache-FF
+          ref: main
+          path: DualCache-FF
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
       - name: Check bare-metal no_std
+        working-directory: cdDB
         run: cargo check --no-default-features
       - name: Check wasm32 bare-metal no_std
+        working-directory: cdDB
         run: cargo check --target wasm32-unknown-unknown --no-default-features
       - name: Run full test suite
+        working-directory: cdDB
         run: cargo test --all-features
       - name: Clippy deny warnings
+        working-directory: cdDB
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   miri:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: cdDB
+      - uses: actions/checkout@v4
+        with:
+          repository: hianova/no_std_tool
+          ref: master
+          path: no_std_tool
+      - uses: actions/checkout@v4
+        with:
+          repository: hianova/DualCache-FF
+          ref: main
+          path: DualCache-FF
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - name: Miri UB and data-race verification
-        run: cargo +nightly miri test --all-features --test core_and_concurrency
+        working-directory: cdDB
+        run: cargo miri test --all-features --test core_and_concurrency
