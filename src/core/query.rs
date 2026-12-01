@@ -112,19 +112,17 @@ impl<'a> QueryResult<'a> {
 }
 
 /// Wait-free query session pinning the calling thread once across all nodes in a batch.
-pub struct QuerySession<'p, 't, const BLOOM_WORDS: usize, const MAX_THREADS: usize> {
+pub struct QuerySession<'p, 't, const MAX_THREADS: usize> {
     guard: QsbrGuard<'p, MAX_THREADS>,
-    table: &'t TableEngine<BLOOM_WORDS, MAX_THREADS>,
+    table: &'t TableEngine<MAX_THREADS>,
     scratch_u32: Vec<u32>,
 }
 
-impl<'p, 't, const BLOOM_WORDS: usize, const MAX_THREADS: usize>
-    QuerySession<'p, 't, BLOOM_WORDS, MAX_THREADS>
-{
+impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
     #[inline]
     pub fn new(
         participant: &'p mut QsbrParticipant<'t, MAX_THREADS>,
-        table: &'t TableEngine<BLOOM_WORDS, MAX_THREADS>,
+        table: &'t TableEngine<MAX_THREADS>,
     ) -> Self {
         Self {
             guard: participant.pin(),
@@ -138,9 +136,6 @@ impl<'p, 't, const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     where
         'p: 's,
     {
-        if !self.table.may_contain(entity_id) {
-            return QueryResult::None;
-        }
         let snap = self.table.load_snapshot(&self.guard);
         let Some(&row) = snap.entity_to_row.get(&entity_id) else {
             return QueryResult::None;

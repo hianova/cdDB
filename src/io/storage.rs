@@ -484,10 +484,10 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
 
 /// Replays committed records from `storage` followed by uncompacted frames in `wal` into `table`,
 /// backfilling any recovered WAL commands back into `storage` so `evict_cold()` stays consistent.
-pub fn recover_into_table<const B: usize, const M: usize>(
+pub fn recover_into_table<const M: usize>(
     storage: &Storage<M>,
     wal: &dyn crate::io::wal::WalProvider,
-    table: &crate::core::column::TableEngine<B, M>,
+    table: &crate::core::column::TableEngine<M>,
 ) -> Result<(), String> {
     let persisted = storage.load_all_live()?;
     if !persisted.is_empty() {

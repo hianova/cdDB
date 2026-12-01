@@ -28,17 +28,17 @@
 
 | Benchmark | Baseline | `cdDB` v4 (`#![forbid(unsafe_code)]`) | Notes |
 |---|---:|---:|---|
-| **DOD Paged NEON Scan (4M `u32`, 2 passes)** | Scalar `4.920 ms` | **NEON `1.804 ms` (`17.74 GB/s`)** | **2.73x** speedup (`filter_gt`: `8.818 ms`) |
-| **1M-Row Paged CoW Update (`245` pages)** | Full-column clone | **`1.22 us/update`** | **`244/245` pages shared via `Arc` CoW** |
-| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `71.90 M QPS` | **`60.07 M QPS`** | 0.84x |
-| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `14.11 M QPS` | **`222.41 M QPS`** | **15.76x** faster (scales linearly) |
-| **Embedded WAL Throughput** | `Sync` `285 ops/s` | **`AsyncGroupCommit` `39,529 ops/s`** | **138.5x** (`BufWriter` + persistent handle) |
-| **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `844.8 ns/op` | **Promoted `DualCacheFF` `12.7 ns/op`** | **66.4x** faster |
-| **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `48.87 M` / `1.95M` | **Unified (`4` threads) `41.77 M` / `1.67M`** | **P50 `463 us`**, **`0` idle wakeups/sec** |
-| **Zero-Dep Async Future (`commit_async`)** | — | **`56,541 commits/s`** | **P50 `16 us`**, **P99 `47 us` (`0` `tokio` deps)** |
-| **1.5M-Row `CDCS` Snapshot + NEON (`<=`, `==`)** | — | **save `114.3 ms` / load `104.7 ms`** | **NEON `<=` `0.092 ms` (`65.48 GB/s`)**, **Dict `==` `0.081 ms`** |
-| **v4 TTL Cache (`TtlEntityCache`, 4T + Sweep)** | — | **4T `get_live` `67.75 M ops/s`** | **`sweep(2048)` `99.5 us` (`next_deadline = None` idle)** |
-| **v4 Compressed Warm Tier (`CompressedWarmStore`)** | Raw `u32` / IEEE `f64` | **`BitPackedU64Page` `4.57x` over `u32`** | **O(1) `get_warm_u32_at` `28.0 ns`**, **`LosslessF64` `3.75x` (`2.48 ms` decode)** |
+| **DOD Paged NEON Scan (4M `u32`, 2 passes)** | Scalar `4.898 ms` | **NEON `1.821 ms` (`17.57 GB/s`)** | **2.69x** speedup (`filter_gt`: `8.816 ms`) |
+| **1M-Row Paged CoW Update (`245` pages)** | Full-column clone | **`1.24 us/update`** | **`244/245` pages shared via `Arc` CoW** |
+| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `70.57 M QPS` | **`64.40 M QPS`** | **0.91x** (single hash, no Bloom overhead) |
+| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `14.53 M QPS` | **`181.99 M QPS`** | **12.53x** faster (scales linearly) |
+| **Embedded WAL Throughput** | `Sync` `282 ops/s` | **`AsyncGroupCommit` `41,253 ops/s`** | **146.3x** (`BufWriter` + persistent handle) |
+| **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `842.2 ns/op` | **Promoted `DualCacheFF` `13.5 ns/op`** | **62.2x** faster |
+| **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `53.12 M` / `2.12M` | **Unified (`4` threads) `54.27 M` / `2.17M`** | **P50 `301 us`**, **`0` idle wakeups/sec** |
+| **Zero-Dep Async Future (`commit_async`)** | — | **`66,636 commits/s`** | **P50 `14 us`**, **P99 `25 us` (`0` `tokio` deps)** |
+| **1.5M-Row `CDCS` Snapshot + NEON (`<=`, `==`)** | — | **save `115.2 ms` / load `104.5 ms`** | **NEON `<=` `0.084 ms` (`71.77 GB/s`)**, **Dict `==` `0.079 ms`** |
+| **v4 TTL Cache (`TtlEntityCache`, 4T + Sweep)** | — | **4T `get_live` `60.16 M ops/s`** | **`sweep(2048)` `106.7 us` (`next_deadline = None` idle)** |
+| **v4 Compressed Warm Tier (`CompressedWarmStore`)** | Raw `u32` / IEEE `f64` | **`BitPackedU64Page` `4.57x` over `u32`** | **O(1) `get_warm_u32_at` `27.9 ns`**, **`LosslessF64` `3.75x` (`2.55 ms` decode)** |
 
 ## Quick Start
 
@@ -47,7 +47,7 @@
 ```rust
 use cd_db::{EmbeddedDb, QueryNode, WalMode, entity_with_int};
 
-let db = EmbeddedDb::<1024, 64>::open("./my_db", WalMode::Sync).unwrap();
+let db = EmbeddedDb::<64>::open("./my_db", WalMode::Sync).unwrap();
 db.insert_entity(entity_with_int(1, "score", 420)).unwrap();
 
 db.execute_batch(&[QueryNode::CountGt { attr: "score", threshold: 100 }], |res| {
@@ -61,7 +61,7 @@ let _ = db.compact().unwrap();
 ```rust
 use cd_db::{CacheConfig, CdDBDispatcher, QueryNode, WriteCommand, entity_with_int};
 
-let mut db = CdDBDispatcher::<1024, 64>::new_std("./cluster_data", CacheConfig::default());
+let mut db = CdDBDispatcher::<64>::new_std("./cluster_data", CacheConfig::default());
 let users = db.register_partition("users").unwrap();
 
 // Sync path:

@@ -4,7 +4,6 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use no_std_tool::collections::SimpleBloom;
 use no_std_tool::simd::{CmpOp, count_cmp_u32, filter_cmp_u32, sum_cmp_u32};
 use no_std_tool::sync::SpinMutex;
 use no_std_tool::{QsbrCollector, QsbrGuard, RcuCell};
@@ -578,30 +577,24 @@ fn publish_staged<T, const M: usize>(
     }
 }
 
-/// Bare-metal (`#![no_std]`) wait-free DOD columnar table engine protected by QSBR + Bloom.
-pub struct TableEngine<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize = 64> {
+/// Bare-metal (`#![no_std]`) wait-free DOD columnar table engine protected by QSBR.
+pub struct TableEngine<const MAX_THREADS: usize = 64> {
     collector: Arc<QsbrCollector<MAX_THREADS>>,
     snapshot: RcuCell<TableSnapshot<MAX_THREADS>, MAX_THREADS>,
-    bloom: SimpleBloom<BLOOM_WORDS>,
     writer_lock: SpinMutex<TableSnapshot<MAX_THREADS>>,
 }
 
-impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize> Default
-    for TableEngine<BLOOM_WORDS, MAX_THREADS>
-{
+impl<const MAX_THREADS: usize> Default for TableEngine<MAX_THREADS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
-    TableEngine<BLOOM_WORDS, MAX_THREADS>
-{
+impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
     pub fn new() -> Self {
         Self {
             collector: Arc::new(QsbrCollector::new()),
             snapshot: RcuCell::new(TableSnapshot::new()),
-            bloom: SimpleBloom::new(),
             writer_lock: SpinMutex::new(TableSnapshot::new()),
         }
     }
@@ -611,11 +604,6 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         &self.collector
     }
 
-    #[inline(always)]
-    pub fn bloom(&self) -> &SimpleBloom<BLOOM_WORDS> {
-        &self.bloom
-    }
-
     /// Loads the current RCU snapshot under a caller's active [`QsbrGuard`].
     #[inline(always)]
     pub fn load_snapshot<'g>(
@@ -623,12 +611,6 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         guard: &'g QsbrGuard<'_, MAX_THREADS>,
     ) -> &'g TableSnapshot<MAX_THREADS> {
         self.snapshot.load(guard)
-    }
-
-    /// Returns whether `entity_id` is likely present according to the lock-free Bloom filter.
-    #[inline(always)]
-    pub fn may_contain(&self, entity_id: usize) -> bool {
-        self.bloom.contains(&entity_id)
     }
 
     /// Atomically applies a batch of [`WriteCommand`]s under a single group RCU publish.
@@ -664,7 +646,6 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                             &mut blob_staged,
                             &guard,
                         );
-                        self.bloom.insert(&entity.entity_id);
                     }
                     WriteCommand::BatchInsert(entities) => {
                         for entity in entities {
@@ -676,7 +657,6 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
                                 &mut blob_staged,
                                 &guard,
                             );
-                            self.bloom.insert(&entity.entity_id);
                         }
                     }
                     WriteCommand::Delete { entity_id } => {
@@ -800,10 +780,6 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             .writer_lock
             .lock()
             .map_err(|_| "writer lock poisoned")?;
-        self.bloom.clear();
-        for &eid in next.entity_to_row.keys() {
-            self.bloom.insert(&eid);
-        }
         *guard = next.clone();
         self.snapshot.swap(next, &self.collector);
         drop(guard);

@@ -45,7 +45,7 @@ fn std_embedded_db_wal_sync_reopen_and_compact() {
     let path = dir.str_path();
 
     {
-        let db = EmbeddedDb::<256, 16>::open(&path, WalMode::Sync).unwrap();
+        let db = EmbeddedDb::<16>::open(&path, WalMode::Sync).unwrap();
         for id in 1..=20 {
             db.insert_entity(entity_with_int(id, "bal", (id * 10) as u32))
                 .unwrap();
@@ -59,7 +59,7 @@ fn std_embedded_db_wal_sync_reopen_and_compact() {
 
     // Reopen before compaction -> WAL + entities.bin recover exact state.
     {
-        let reopened = EmbeddedDb::<256, 16>::open(&path, WalMode::Sync).unwrap();
+        let reopened = EmbeddedDb::<16>::open(&path, WalMode::Sync).unwrap();
         assert_eq!(reopened.get_int(10, "bal"), Some(7777));
         assert_eq!(reopened.get_int(3, "bal"), None);
         assert_eq!(reopened.get_int(20, "bal"), Some(200));
@@ -70,7 +70,7 @@ fn std_embedded_db_wal_sync_reopen_and_compact() {
 
     // Reopen after compaction + WAL truncation -> zero data loss, zero deleted resurrection.
     {
-        let compacted = EmbeddedDb::<256, 16>::open(&path, WalMode::Sync).unwrap();
+        let compacted = EmbeddedDb::<16>::open(&path, WalMode::Sync).unwrap();
         assert_eq!(compacted.table().live_entities(), 19);
         assert_eq!(compacted.get_int(10, "bal"), Some(7777));
         assert_eq!(compacted.get_int(3, "bal"), None);
@@ -84,7 +84,7 @@ fn std_wal_async_group_commit_and_shutdown() {
 
     {
         let db =
-            EmbeddedDb::<256, 16>::open(&path, WalMode::AsyncGroupCommit(Duration::from_millis(5)))
+            EmbeddedDb::<16>::open(&path, WalMode::AsyncGroupCommit(Duration::from_millis(5)))
                 .unwrap();
         for id in 1..=50 {
             db.insert_entity(entity_with_int(id, "hits", id as u32))
@@ -93,7 +93,7 @@ fn std_wal_async_group_commit_and_shutdown() {
         db.sync().unwrap();
     }
 
-    let recovered = EmbeddedDb::<256, 16>::open(&path, WalMode::Sync).unwrap();
+    let recovered = EmbeddedDb::<16>::open(&path, WalMode::Sync).unwrap();
     assert_eq!(recovered.table().live_entities(), 50);
     assert_eq!(recovered.get_int(42, "hits"), Some(42));
 }
@@ -129,7 +129,7 @@ fn std_dispatcher_async_commit_compact_and_reopen() {
     let path = dir.str_path();
 
     {
-        let mut db = CdDBDispatcher::<256, 16>::new_std(&path, CacheConfig::default());
+        let mut db = CdDBDispatcher::<16>::new_std(&path, CacheConfig::default());
         let tx = db
             .register_partition_with_wal("orders", WalMode::AsyncGroupCommit(Duration::from_millis(5)))
             .unwrap();
@@ -146,7 +146,7 @@ fn std_dispatcher_async_commit_compact_and_reopen() {
         assert_eq!(live, 24);
     }
 
-    let mut reopened = CdDBDispatcher::<256, 16>::new_std(&path, CacheConfig::default());
+    let mut reopened = CdDBDispatcher::<16>::new_std(&path, CacheConfig::default());
     let _tx = reopened.register_partition("orders").unwrap();
     let mut amt_5 = Some(0);
     let mut amt_25 = None;
@@ -178,7 +178,7 @@ fn std_columnar_snapshot_projection_restore_and_crc_check() {
     let snap_path = format!("{}/radar.cdcs", dir.str_path());
     let fs = StdFs;
 
-    let db = EmbeddedDb::<256, 16>::open(&format!("{}/db", dir.str_path()), WalMode::Sync).unwrap();
+    let db = EmbeddedDb::<16>::open(&format!("{}/db", dir.str_path()), WalMode::Sync).unwrap();
     for id in 1..=10usize {
         db.insert_entity(entity_with_int(id, "event_ts", 202000 + id as u32))
             .unwrap();
@@ -205,7 +205,7 @@ fn std_columnar_snapshot_projection_restore_and_crc_check() {
     let loaded_dict = ColumnarSnapshotReader::load_dict_column(&fs, &snap_path, "term").unwrap();
     assert_eq!(loaded_dict.count_eq("topology"), 5);
 
-    let restored = TableEngine::<256, 16>::new();
+    let restored = TableEngine::<16>::new();
     assert_eq!(
         ColumnarSnapshotReader::load_into_table(&fs, &snap_path, &restored).unwrap(),
         10

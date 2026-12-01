@@ -12,7 +12,7 @@ use cd_db::{CacheConfig, TtlEntityCache};
 #[test]
 fn embedded_db_ttl_expiry_and_idle_next_deadline() {
     let fs = Arc::new(MemoryFs::new());
-    let db = EmbeddedDb::<256, 16>::open_memory("/v4_ttl", fs, true).unwrap();
+    let db = EmbeddedDb::<16>::open_memory("/v4_ttl", fs, true).unwrap();
     assert_eq!(db.ttl_cache().next_deadline_tick(), None);
     assert_eq!(db.ttl_cache().active_timers(), 0);
 
@@ -67,7 +67,7 @@ fn embedded_db_ttl_expiry_and_idle_next_deadline() {
 fn embedded_db_compress_u32_column_to_warm_and_o1_lookup() {
     let n: usize = if cfg!(miri) { 128 } else { 4096 };
     let fs = Arc::new(MemoryFs::new());
-    let db = EmbeddedDb::<256, 16>::open_memory("/v4_warm", fs, false).unwrap();
+    let db = EmbeddedDb::<16>::open_memory("/v4_warm", fs, false).unwrap();
 
     for i in 0..n {
         let score = 10_000 + ((i as u32) % 128);

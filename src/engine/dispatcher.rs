@@ -49,10 +49,10 @@ pub struct DbMetrics {
 
 const PARTITION_QUEUE_CAP: usize = if cfg!(miri) { 64 } else { 4096 };
 
-struct PartitionRuntime<const BLOOM_WORDS: usize, const MAX_THREADS: usize> {
+struct PartitionRuntime<const MAX_THREADS: usize> {
     name: String,
     partition_id: u32,
-    table: Arc<TableEngine<BLOOM_WORDS, MAX_THREADS>>,
+    table: Arc<TableEngine<MAX_THREADS>>,
     storage: Arc<Storage<MAX_THREADS>>,
     queue: Arc<BoundedQueue<PartitionCommand, PARTITION_QUEUE_CAP>>,
     closed: Arc<AtomicBool>,
@@ -169,10 +169,10 @@ impl PartitionWriter {
 }
 
 /// Multi-partition concurrent database engine (`Postgres`-style unified worker-per-partition routing).
-pub struct CdDBDispatcher<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize = 64> {
+pub struct CdDBDispatcher<const MAX_THREADS: usize = 64> {
     base_path: String,
     fs: Arc<dyn FileSystem>,
-    partitions: AHashMap<String, PartitionRuntime<BLOOM_WORDS, MAX_THREADS>>,
+    partitions: AHashMap<String, PartitionRuntime<MAX_THREADS>>,
     next_partition_id: u32,
     #[cfg(feature = "dualcache-ff")]
     cold_cache: Arc<ColdCache<MAX_THREADS>>,
@@ -180,9 +180,7 @@ pub struct CdDBDispatcher<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: us
     cache_daemon_enabled: bool,
 }
 
-impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
-    CdDBDispatcher<BLOOM_WORDS, MAX_THREADS>
-{
+impl<const MAX_THREADS: usize> CdDBDispatcher<MAX_THREADS> {
     /// Creates a new dispatcher backed by real OS files (`StdFs`).
     pub fn new_std(base_path: &str, cache_config: CacheConfig) -> Self {
         Self::new_with_fs(base_path, Arc::new(StdFs), cache_config)
@@ -471,7 +469,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     pub fn partition_table(
         &self,
         partition: &str,
-    ) -> Option<Arc<TableEngine<BLOOM_WORDS, MAX_THREADS>>> {
+    ) -> Option<Arc<TableEngine<MAX_THREADS>>> {
         self.partitions.get(partition).map(|rt| Arc::clone(&rt.table))
     }
 
@@ -534,9 +532,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     }
 }
 
-impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize> Drop
-    for CdDBDispatcher<BLOOM_WORDS, MAX_THREADS>
-{
+impl<const MAX_THREADS: usize> Drop for CdDBDispatcher<MAX_THREADS> {
     fn drop(&mut self) {
         for rt in self.partitions.values_mut() {
             rt.closed.store(true, Ordering::Release);

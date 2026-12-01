@@ -95,7 +95,7 @@ fn bench_rcu_batch_queries() {
     const OPS_PER_THREAD: usize = 500_000;
     const BATCH: usize = 64;
 
-    let mut db = CdDBDispatcher::<4096, 64>::new_memory(
+    let mut db = CdDBDispatcher::<64>::new_memory(
         "bench_rcu",
         CacheConfig { daemon_mode: false },
     );
@@ -184,7 +184,7 @@ fn bench_cold_vs_dualcache_and_wal() {
 
     // 1. WAL Sync vs AsyncGroupCommit throughput
     let sync_dir = format!("{path_str}/wal_sync");
-    let sync_db = EmbeddedDb::<256, 16>::open(&sync_dir, WalMode::Sync).unwrap();
+    let sync_db = EmbeddedDb::<16>::open(&sync_dir, WalMode::Sync).unwrap();
     let t_sync = Instant::now();
     for id in 0..200usize {
         sync_db
@@ -194,7 +194,7 @@ fn bench_cold_vs_dualcache_and_wal() {
     let sync_ops = 200.0 / t_sync.elapsed().as_secs_f64();
 
     let async_dir = format!("{path_str}/wal_async");
-    let async_db = EmbeddedDb::<256, 16>::open(
+    let async_db = EmbeddedDb::<16>::open(
         &async_dir,
         WalMode::AsyncGroupCommit(Duration::from_millis(2)),
     )
@@ -257,7 +257,7 @@ fn bench_daemon_cluster_ablation() {
     ] {
         let dir = tmp_base.join(if daemon_mode { "dual" } else { "unified" });
         let dir_str = dir.to_string_lossy().into_owned();
-        let mut db = CdDBDispatcher::<1024, 64>::new_std(&dir_str, CacheConfig { daemon_mode });
+        let mut db = CdDBDispatcher::<64>::new_std(&dir_str, CacheConfig { daemon_mode });
         let mut writers = Vec::with_capacity(PARTITIONS);
         let mut part_names = Vec::with_capacity(PARTITIONS);
         for p in 0..PARTITIONS {
@@ -420,7 +420,7 @@ fn bench_zero_dep_async_futures() {
     let _ = std::fs::remove_dir_all(&tmp);
     let dir_str = tmp.to_string_lossy().into_owned();
 
-    let mut db = CdDBDispatcher::<1024, 64>::new_std(&dir_str, CacheConfig::default());
+    let mut db = CdDBDispatcher::<64>::new_std(&dir_str, CacheConfig::default());
     let tx = db
         .register_partition_with_wal("async_p", WalMode::AsyncGroupCommit(Duration::from_millis(2)))
         .unwrap();

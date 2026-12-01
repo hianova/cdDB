@@ -61,4 +61,4 @@ jobs:
           components: miri
       - name: Miri UB and data-race verification
         working-directory: cdDB
-        run: cargo miri test --all-features --test core_and_concurrency
+        run: cargo miri test --all-features --test core_and_concurrency --test v4_tiering_and_ttl

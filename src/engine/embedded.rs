@@ -29,8 +29,8 @@ use crate::io::wal::{MemoryWal, NoopWal, WalProvider};
 use crate::io::wal::{StdWal, WalMode};
 
 /// Embedded synchronous DOD columnar + WAL database usable in `#![no_std]` or on local disk (`std`).
-pub struct EmbeddedDb<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize = 64> {
-    table: TableEngine<BLOOM_WORDS, MAX_THREADS>,
+pub struct EmbeddedDb<const MAX_THREADS: usize = 64> {
+    table: TableEngine<MAX_THREADS>,
     storage: Storage<MAX_THREADS>,
     wal: Arc<dyn WalProvider>,
     #[cfg(feature = "dualcache-ff")]
@@ -43,9 +43,7 @@ pub struct EmbeddedDb<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize 
     partition_id: u32,
 }
 
-impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
-    EmbeddedDb<BLOOM_WORDS, MAX_THREADS>
-{
+impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
     /// Opens an embedded database backed by real local OS files (`StdFs` + `StdWal`).
     #[cfg(feature = "std")]
     pub fn open(dir_path: &str, wal_mode: WalMode) -> Result<Self, String> {
@@ -109,7 +107,7 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
         })
     }
 
-    pub fn table(&self) -> &TableEngine<BLOOM_WORDS, MAX_THREADS> {
+    pub fn table(&self) -> &TableEngine<MAX_THREADS> {
         &self.table
     }
 

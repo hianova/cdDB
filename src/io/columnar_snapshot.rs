@@ -264,10 +264,7 @@ impl ColumnarSnapshotWriter {
     }
 
     /// Captures all resident rows and typed columns of `table` under a single QSBR pin.
-    pub fn add_table<const B: usize, const M: usize>(
-        &mut self,
-        table: &TableEngine<B, M>,
-    ) -> Result<(), String> {
+    pub fn add_table<const M: usize>(&mut self, table: &TableEngine<M>) -> Result<(), String> {
         let mut part = table
             .collector()
             .domain()
@@ -468,10 +465,10 @@ impl ColumnarSnapshotReader {
     }
 
     /// Restores an entire `CDCS` snapshot directly into [`TableEngine`] at column-page granularity.
-    pub fn load_into_table<const B: usize, const M: usize>(
+    pub fn load_into_table<const M: usize>(
         fs: &dyn FileSystem,
         path: &str,
-        table: &TableEngine<B, M>,
+        table: &TableEngine<M>,
     ) -> Result<usize, String> {
         let file = fs.read_all(path)?;
         let (dir_offset, dir_len) = Self::parse_header_bytes(&file)?;
@@ -566,7 +563,7 @@ pub fn write_entities_snapshot(
     path: &str,
     entities: &[EntityData],
 ) -> Result<(), String> {
-    let table = TableEngine::<256, 8>::new();
+    let table = TableEngine::<8>::new();
     table
         .apply_batch(&[crate::core::commands::WriteCommand::BatchInsert(
             entities.to_vec(),

@@ -16,7 +16,7 @@ use std::thread;
 #[test]
 fn embedded_table_dod_neon_and_query_batch() {
     let fs = Arc::new(MemoryFs::new());
-    let db = EmbeddedDb::<256, 16>::open_memory("mem_db", fs, true).unwrap();
+    let db = EmbeddedDb::<16>::open_memory("mem_db", fs, true).unwrap();
 
     let n = if cfg!(miri) { 75 } else { 513 };
     let mut batch = Vec::with_capacity(n);
@@ -197,7 +197,7 @@ fn crc32_wal_and_storage_recovery_truncated_tail() {
 #[test]
 fn embedded_db_cold_eviction_and_dualcache_promotion() {
     let fs = Arc::new(MemoryFs::new());
-    let db = EmbeddedDb::<256, 16>::open_memory("tiered_mem", fs, true).unwrap();
+    let db = EmbeddedDb::<16>::open_memory("tiered_mem", fs, true).unwrap();
 
     for id in 1..=8 {
         let mut attrs = new_ahash_map();
@@ -230,7 +230,7 @@ fn embedded_db_cold_eviction_and_dualcache_promotion() {
 #[cfg(feature = "std")]
 #[test]
 fn dispatcher_multi_partition_concurrent_readers_writers() {
-    let mut db = CdDBDispatcher::<256, 32>::new_memory(
+    let mut db = CdDBDispatcher::<32>::new_memory(
         "mem_cluster",
         CacheConfig { daemon_mode: false },
     );
@@ -332,7 +332,7 @@ fn wal_crash_recovery_backfills_storage_for_cold_evict() {
     }
 
     // Reopen EmbeddedDb -> WAL recovery must backfill Storage and truncate WAL.
-    let reopened = EmbeddedDb::<256, 16>::open_memory("crash_backfill", fs.clone(), true).unwrap();
+    let reopened = EmbeddedDb::<16>::open_memory("crash_backfill", fs.clone(), true).unwrap();
     assert_eq!(reopened.get_int(77, "hp"), Some(770));
     assert_eq!(reopened.get_int(88, "hp"), Some(880));
 
@@ -375,7 +375,7 @@ fn assert_send_unpin_static<T: Send + Unpin + 'static>(_: &T) {}
 #[cfg(feature = "std")]
 #[test]
 fn dispatcher_async_futures_commit_flush_compact_and_shutdown() {
-    let mut db = CdDBDispatcher::<256, 32>::new_memory(
+    let mut db = CdDBDispatcher::<32>::new_memory(
         "async_mem",
         CacheConfig { daemon_mode: false },
     );
@@ -515,7 +515,7 @@ fn multipage_cmp_and_dict_column_neon() {
 #[test]
 fn columnar_snapshot_projection_and_table_restore() {
     let fs = Arc::new(MemoryFs::new());
-    let db = EmbeddedDb::<256, 16>::open_memory("snap_src", fs.clone(), false).unwrap();
+    let db = EmbeddedDb::<16>::open_memory("snap_src", fs.clone(), false).unwrap();
     db.insert_entity(entity_with_int(10, "ts", 202401)).unwrap();
     db.insert_entity(entity_with_int(20, "ts", 202506)).unwrap();
     db.insert_entity(entity_with_int(30, "ts", 202611)).unwrap();
@@ -549,7 +549,7 @@ fn columnar_snapshot_projection_and_table_restore() {
             .unwrap();
     assert_eq!(loaded_dict.count_eq("wormhole"), 2);
 
-    let restored_table = TableEngine::<256, 16>::new();
+    let restored_table = TableEngine::<16>::new();
     let live = ColumnarSnapshotReader::load_into_table(
         &*fs,
         "snapshots/radar.cdcs",
@@ -557,7 +557,7 @@ fn columnar_snapshot_projection_and_table_restore() {
     )
     .unwrap();
     assert_eq!(live, 3);
-    assert!(restored_table.may_contain(20));
+    assert!(restored_table.snapshot_entity(20).is_some());
 
     let mut part = restored_table.collector().domain().register().unwrap();
     let mut sess = QuerySession::new(&mut part, &restored_table);
@@ -601,7 +601,7 @@ fn schema_macro_query_macro_and_text_dsl() {
     assert_eq!(PaperEvent::from_entity_data(&p1.to_entity_data(1)), Some(p1.clone()));
 
     let fs = Arc::new(MemoryFs::new());
-    let db = EmbeddedDb::<256, 16>::open_memory("dsl_mem", fs, false).unwrap();
+    let db = EmbeddedDb::<16>::open_memory("dsl_mem", fs, false).unwrap();
     db.apply_batch(&[
         p1.to_write_command(1),
         p2.to_write_command(2),
@@ -654,7 +654,7 @@ fn schema_macro_query_macro_and_text_dsl() {
 
     #[cfg(feature = "std")]
     {
-        let mut disp = CdDBDispatcher::<256, 16>::new_memory("dsl_disp", CacheConfig::default());
+        let mut disp = CdDBDispatcher::<16>::new_memory("dsl_disp", CacheConfig::default());
         let tx = disp.register_partition("papers").unwrap();
         tx.send(p1.to_write_command(1)).unwrap();
         tx.flush().unwrap();
