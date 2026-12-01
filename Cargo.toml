@@ -1,9 +1,9 @@
 [package]
 name = "cd_db"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2024"
 license = "MIT"
-description = "Hardware-affinity DOD columnar + WAL tiered storage engine with #![forbid(unsafe_code)] atop no_std_tool (NEON + AVX2) and DualCache-FF v5"
+description = "Hardware-affinity DOD columnar + WAL tiered storage engine with #![forbid(unsafe_code)] atop no_std_tool (NEON + AVX2) and DualCache-FF v6"
 keywords = ["database", "columnar", "wal", "qsbr", "no_std"]
 categories = ["database-implementations", "data-structures", "no-std"]
 

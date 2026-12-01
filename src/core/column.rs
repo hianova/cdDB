@@ -4,7 +4,10 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use no_std_tool::simd::{CmpOp, count_cmp_u32, filter_cmp_u32, sum_cmp_u32};
+use no_std_tool::simd::{
+    CmpOp, count_cmp_u32, count_valid_u32, filter_cmp_u32, max_valid_u32, min_valid_u32,
+    sum_cmp_u32, sum_valid_u32,
+};
 use no_std_tool::sync::SpinMutex;
 use no_std_tool::{QsbrCollector, QsbrGuard, RcuCell};
 
@@ -286,25 +289,35 @@ impl ColumnData<u32> {
     /// Vectorized extraction of matching global row indices satisfying `col[i] <op> threshold` into `out`.
     #[inline]
     pub fn filter_cmp_into(&self, op: CmpOp, threshold: u32, out: &mut Vec<u32>) -> usize {
-        if out.len() < self.len {
-            out.resize(self.len, 0);
+        out.clear();
+        let max_page_len = self.pages.iter().map(|p| p.data.len()).max().unwrap_or(0);
+        if max_page_len == 0 {
+            return 0;
         }
-        let mut written = 0usize;
+        let mut stack_buf = [0u32; 256];
+        let mut heap_buf;
+        let scratch: &mut [u32] = if max_page_len <= stack_buf.len() {
+            &mut stack_buf[..max_page_len]
+        } else {
+            heap_buf = alloc::vec![0u32; max_page_len];
+            &mut heap_buf
+        };
         for (page_idx, page) in self.pages.iter().enumerate() {
             if !page.is_empty() {
                 let page_written =
-                    filter_cmp_u32(&page.data, &page.valid, op, threshold, &mut out[written..]);
-                if page_idx > 0 && page_written > 0 {
-                    let base = (page_idx * COLUMN_PAGE_ROWS) as u32;
-                    for slot in &mut out[written..written + page_written] {
-                        *slot += base;
+                    filter_cmp_u32(&page.data, &page.valid, op, threshold, scratch);
+                if page_written > 0 {
+                    out.reserve(page_written);
+                    if page_idx == 0 {
+                        out.extend_from_slice(&scratch[..page_written]);
+                    } else {
+                        let base = (page_idx * COLUMN_PAGE_ROWS) as u32;
+                        out.extend(scratch[..page_written].iter().map(|&idx| idx + base));
                     }
                 }
-                written += page_written;
             }
         }
-        out.truncate(written);
-        written
+        out.len()
     }
 
     /// Vectorized count of valid elements strictly greater than `threshold` (ARM64 NEON / scalar).
@@ -326,6 +339,13 @@ impl ColumnData<u32> {
     }
 
     pub(crate) fn encode_u32_into(&self, out: &mut Vec<u8>) {
+        let total_bytes: usize = 12
+            + self
+                .pages
+                .iter()
+                .map(|p| 8 + p.data.len() * 4 + p.valid.len() * 8)
+                .sum::<usize>();
+        out.reserve(total_bytes);
         out.extend_from_slice(&(self.len as u64).to_le_bytes());
         out.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
         for page in &self.pages {
@@ -350,78 +370,104 @@ impl ColumnData<u32> {
         let mut pages = Vec::with_capacity(num_pages);
         for _ in 0..num_pages {
             let data_len = read_u32(buf, pos)? as usize;
-            if data_len.saturating_mul(4) > buf.len().saturating_sub(*pos) {
-                return None;
-            }
+            let data_bytes = data_len.checked_mul(4)?;
+            let data_end = pos.checked_add(data_bytes)?;
+            let data_slice = buf.get(*pos..data_end)?;
+            *pos = data_end;
             let mut data = Vec::with_capacity(data_len);
-            for _ in 0..data_len {
-                data.push(read_u32(buf, pos)?);
-            }
+            data.extend(
+                data_slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            );
+
             let valid_len = read_u32(buf, pos)? as usize;
-            if valid_len.saturating_mul(8) > buf.len().saturating_sub(*pos) {
-                return None;
-            }
+            let valid_bytes = valid_len.checked_mul(8)?;
+            let valid_end = pos.checked_add(valid_bytes)?;
+            let valid_slice = buf.get(*pos..valid_end)?;
+            *pos = valid_end;
             let mut valid = Vec::with_capacity(valid_len);
-            for _ in 0..valid_len {
-                valid.push(read_u64(buf, pos)?);
-            }
+            valid.extend(
+                valid_slice
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_le_bytes),
+            );
             pages.push(Arc::new(ColumnPage { data, valid }));
         }
         Some(Self::from_pages(pages, len))
     }
 
-    /// Computes numeric aggregations across pages respecting packed validity bitmaps.
-    pub fn aggregate(&self, op: AggregateOp) -> Option<AggregateOutput> {
+    #[inline]
+    fn count_valid_rows(&self) -> usize {
         let mut count = 0usize;
-        let mut sum = 0u64;
-        let mut min_v = u32::MAX;
-        let mut max_v = u32::MIN;
-
         for page in &self.pages {
-            let plen = page.data.len();
-            let full_words = plen >> 6;
-            for w in 0..full_words {
-                let mut mask = page.valid.get(w).copied().unwrap_or(0);
-                let base = w << 6;
-                while mask != 0 {
-                    let tz = mask.trailing_zeros() as usize;
-                    let v = page.data[base + tz];
-                    count += 1;
-                    sum += v as u64;
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                    mask &= mask - 1;
-                }
-            }
-            for idx in (full_words << 6)..plen {
-                if page.is_valid(idx) {
-                    let v = page.data[idx];
-                    count += 1;
-                    sum += v as u64;
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                }
+            if !page.is_empty() {
+                count += count_valid_u32(&page.data, &page.valid);
             }
         }
+        count
+    }
 
-        if count == 0 && !matches!(op, AggregateOp::Count) {
-            return None;
+    /// Computes numeric aggregations across pages respecting packed validity bitmaps
+    /// using `no_std_tool::simd` NEON/AVX2 valid-masked kernels.
+    pub fn aggregate(&self, op: AggregateOp) -> Option<AggregateOutput> {
+        match op {
+            AggregateOp::Count => Some(AggregateOutput::Count(self.count_valid_rows())),
+            AggregateOp::Sum => {
+                let mut sum = 0u64;
+                for page in &self.pages {
+                    if !page.is_empty() {
+                        sum += sum_valid_u32(&page.data, &page.valid);
+                    }
+                }
+                if sum == 0 && self.count_valid_rows() == 0 {
+                    None
+                } else {
+                    Some(AggregateOutput::Sum(sum))
+                }
+            }
+            AggregateOp::Avg => {
+                let count = self.count_valid_rows();
+                if count == 0 {
+                    return None;
+                }
+                let mut sum = 0u64;
+                for page in &self.pages {
+                    if !page.is_empty() {
+                        sum += sum_valid_u32(&page.data, &page.valid);
+                    }
+                }
+                Some(AggregateOutput::Avg(sum as f64 / count as f64))
+            }
+            AggregateOp::Min => {
+                let mut best: Option<u32> = None;
+                for page in &self.pages {
+                    if !page.is_empty()
+                        && let Some(m) = min_valid_u32(&page.data, &page.valid)
+                    {
+                        best = Some(best.map_or(m, |cur| cur.min(m)));
+                    }
+                }
+                best.map(AggregateOutput::Min)
+            }
+            AggregateOp::Max => {
+                let mut best: Option<u32> = None;
+                for page in &self.pages {
+                    if !page.is_empty()
+                        && let Some(m) = max_valid_u32(&page.data, &page.valid)
+                    {
+                        best = Some(best.map_or(m, |cur| cur.max(m)));
+                    }
+                }
+                best.map(AggregateOutput::Max)
+            }
         }
-        Some(match op {
-            AggregateOp::Count => AggregateOutput::Count(count),
-            AggregateOp::Sum => AggregateOutput::Sum(sum),
-            AggregateOp::Avg => AggregateOutput::Avg(sum as f64 / count as f64),
-            AggregateOp::Min => AggregateOutput::Min(min_v),
-            AggregateOp::Max => AggregateOutput::Max(max_v),
-        })
     }
 }
 
@@ -458,12 +504,164 @@ impl<T: Default + Clone + Send + Sync + 'static, const MAX_THREADS: usize>
     }
 }
 
+/// Number of `Arc`-wrapped directory shards in [`ShardedEntityIndex`].
+pub const DIR_SHARDS: usize = if cfg!(miri) { 16 } else { 256 };
+
+#[inline(always)]
+const fn dir_shard_idx(entity_id: usize) -> usize {
+    let mut x = entity_id as u64;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    (x as usize) & (DIR_SHARDS - 1)
+}
+
+/// Sharded Copy-on-Write entity-to-row index keeping new-row inserts O(1/shards).
+#[derive(Clone)]
+pub struct ShardedEntityIndex {
+    shards: [Arc<AHashMap<usize, usize>>; DIR_SHARDS],
+    len: usize,
+}
+
+impl Default for ShardedEntityIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardedEntityIndex {
+    pub fn new() -> Self {
+        Self {
+            shards: core::array::from_fn(|_| Arc::new(new_ahash_map())),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn get(&self, entity_id: &usize) -> Option<&usize> {
+        self.shards[dir_shard_idx(*entity_id)].get(entity_id)
+    }
+
+    #[inline(always)]
+    pub fn contains_key(&self, entity_id: &usize) -> bool {
+        self.shards[dir_shard_idx(*entity_id)].contains_key(entity_id)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, entity_id: usize, row: usize) -> Option<usize> {
+        let shard = &mut self.shards[dir_shard_idx(entity_id)];
+        let prev = Arc::make_mut(shard).insert(entity_id, row);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        prev
+    }
+
+    #[inline]
+    pub fn remove(&mut self, entity_id: &usize) -> Option<usize> {
+        let idx = dir_shard_idx(*entity_id);
+        if !self.shards[idx].contains_key(entity_id) {
+            return None;
+        }
+        let prev = Arc::make_mut(&mut self.shards[idx]).remove(entity_id);
+        if prev.is_some() {
+            self.len -= 1;
+        }
+        prev
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&usize, &usize)> {
+        self.shards.iter().flat_map(|s| s.iter())
+    }
+}
+
+/// Paged Copy-on-Write reverse row-to-entity directory (`4096` slots/page).
+#[derive(Clone, Debug)]
+pub struct PagedRowToEntity {
+    pages: Vec<Arc<Vec<Option<usize>>>>,
+    len: usize,
+}
+
+impl Default for PagedRowToEntity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PagedRowToEntity {
+    pub fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn get(&self, row: usize) -> Option<usize> {
+        if row >= self.len {
+            return None;
+        }
+        self.pages
+            .get(row / COLUMN_PAGE_ROWS)
+            .and_then(|p| p.get(row % COLUMN_PAGE_ROWS))
+            .copied()
+            .flatten()
+    }
+
+    #[inline]
+    pub fn set(&mut self, row: usize, val: Option<usize>) {
+        let page_idx = row / COLUMN_PAGE_ROWS;
+        let offset = row % COLUMN_PAGE_ROWS;
+        while self.pages.len() <= page_idx {
+            self.pages.push(Arc::new(Vec::new()));
+        }
+        let page = Arc::make_mut(&mut self.pages[page_idx]);
+        if offset >= page.len() {
+            page.resize(offset + 1, None);
+        }
+        page[offset] = val;
+        if row + 1 > self.len {
+            self.len = row + 1;
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: Option<usize>) -> usize {
+        let idx = self.len;
+        self.set(idx, val);
+        idx
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+        (0..self.len).map(|row| self.get(row))
+    }
+}
+
 /// Immutable RCU snapshot of a table's row directory and typed column handles.
 #[derive(Clone)]
 pub struct TableSnapshot<const MAX_THREADS: usize> {
-    pub entity_to_row: AHashMap<usize, usize>,
-    pub row_to_entity: Vec<Option<usize>>,
-    pub free_rows: Vec<usize>,
+    pub entity_to_row: ShardedEntityIndex,
+    pub row_to_entity: PagedRowToEntity,
+    pub free_rows: Arc<Vec<usize>>,
     pub int_cols: AHashMap<String, Arc<ColumnArray<u32, MAX_THREADS>>>,
     pub str_cols: AHashMap<String, Arc<ColumnArray<String, MAX_THREADS>>>,
     pub blob_cols: AHashMap<String, Arc<ColumnArray<Vec<u8>, MAX_THREADS>>>,
@@ -478,9 +676,9 @@ impl<const MAX_THREADS: usize> Default for TableSnapshot<MAX_THREADS> {
 impl<const MAX_THREADS: usize> TableSnapshot<MAX_THREADS> {
     pub fn new() -> Self {
         Self {
-            entity_to_row: new_ahash_map(),
-            row_to_entity: Vec::new(),
-            free_rows: Vec::new(),
+            entity_to_row: ShardedEntityIndex::new(),
+            row_to_entity: PagedRowToEntity::new(),
+            free_rows: Arc::new(Vec::new()),
             int_cols: new_ahash_map(),
             str_cols: new_ahash_map(),
             blob_cols: new_ahash_map(),
@@ -491,28 +689,31 @@ impl<const MAX_THREADS: usize> TableSnapshot<MAX_THREADS> {
         self.entity_to_row.len()
     }
 
-    fn alloc_row(&mut self, entity_id: usize) -> usize {
+    fn alloc_row(&mut self, entity_id: usize) -> (usize, bool) {
         if let Some(&existing) = self.entity_to_row.get(&entity_id) {
-            return existing;
+            return (existing, false);
         }
-        let row = if let Some(reused) = self.free_rows.pop() {
-            self.row_to_entity[reused] = Some(entity_id);
+        let reused_opt = if self.free_rows.is_empty() {
+            None
+        } else {
+            Arc::make_mut(&mut self.free_rows).pop()
+        };
+        let row = if let Some(reused) = reused_opt {
+            self.row_to_entity.set(reused, Some(entity_id));
             reused
         } else {
-            let idx = self.row_to_entity.len();
-            self.row_to_entity.push(Some(entity_id));
-            idx
+            self.row_to_entity.push(Some(entity_id))
         };
         self.entity_to_row.insert(entity_id, row);
-        row
+        (row, true)
     }
 
     fn free_row(&mut self, entity_id: usize) -> Option<usize> {
         let row = self.entity_to_row.remove(&entity_id)?;
-        if let Some(slot) = self.row_to_entity.get_mut(row) {
-            *slot = None;
+        if row < self.row_to_entity.len() {
+            self.row_to_entity.set(row, None);
         }
-        self.free_rows.push(row);
+        Arc::make_mut(&mut self.free_rows).push(row);
         Some(row)
     }
 }
@@ -524,6 +725,7 @@ fn stage_col_update<T, const M: usize>(
     row: usize,
     val: T,
     guard: &QsbrGuard<'_, M>,
+    schema_changed: &mut bool,
 ) where
     T: Default + Clone + Send + Sync + 'static,
 {
@@ -534,6 +736,7 @@ fn stage_col_update<T, const M: usize>(
     let mut col_data = if let Some(arr) = cols.get(name) {
         arr.load(guard).clone()
     } else {
+        *schema_changed = true;
         cols.insert(String::from(name), Arc::new(ColumnArray::new()));
         ColumnData::new()
     };
@@ -626,6 +829,8 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
         let mut int_staged: AHashMap<String, ColumnData<u32>> = new_ahash_map();
         let mut str_staged: AHashMap<String, ColumnData<String>> = new_ahash_map();
         let mut blob_staged: AHashMap<String, ColumnData<Vec<u8>>> = new_ahash_map();
+        let mut dir_changed = false;
+        let mut schema_changed = false;
 
         {
             let mut part = self
@@ -645,6 +850,8 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
                             &mut str_staged,
                             &mut blob_staged,
                             &guard,
+                            &mut dir_changed,
+                            &mut schema_changed,
                         );
                     }
                     WriteCommand::BatchInsert(entities) => {
@@ -656,11 +863,14 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
                                 &mut str_staged,
                                 &mut blob_staged,
                                 &guard,
+                                &mut dir_changed,
+                                &mut schema_changed,
                             );
                         }
                     }
                     WriteCommand::Delete { entity_id } => {
                         if let Some(row) = snap.free_row(*entity_id) {
+                            dir_changed = true;
                             clear_row_in_family(&snap.int_cols, &mut int_staged, row, &guard);
                             clear_row_in_family(&snap.str_cols, &mut str_staged, row, &guard);
                             clear_row_in_family(&snap.blob_cols, &mut blob_staged, row, &guard);
@@ -673,13 +883,16 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
         publish_staged(&snap.int_cols, int_staged, &self.collector);
         publish_staged(&snap.str_cols, str_staged, &self.collector);
         publish_staged(&snap.blob_cols, blob_staged, &self.collector);
-        self.snapshot.swap(snap.clone(), &self.collector);
+        if dir_changed || schema_changed {
+            self.snapshot.swap(snap.clone(), &self.collector);
+        }
         drop(snap);
 
         let _ = self.collector.collect();
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_insert_entity(
         snap: &mut TableSnapshot<MAX_THREADS>,
         entity: &EntityData,
@@ -687,22 +900,49 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
         str_staged: &mut AHashMap<String, ColumnData<String>>,
         blob_staged: &mut AHashMap<String, ColumnData<Vec<u8>>>,
         guard: &QsbrGuard<'_, MAX_THREADS>,
+        dir_changed: &mut bool,
+        schema_changed: &mut bool,
     ) {
-        let is_existing = snap.entity_to_row.contains_key(&entity.entity_id);
-        let row = snap.alloc_row(entity.entity_id);
-        if is_existing {
+        let (row, is_new) = snap.alloc_row(entity.entity_id);
+        if is_new {
+            *dir_changed = true;
+        } else {
             clear_row_in_family(&snap.int_cols, int_staged, row, guard);
             clear_row_in_family(&snap.str_cols, str_staged, row, guard);
             clear_row_in_family(&snap.blob_cols, blob_staged, row, guard);
         }
         for (k, &v) in entity.attributes_int.iter() {
-            stage_col_update(&mut snap.int_cols, int_staged, k, row, v, guard);
+            stage_col_update(
+                &mut snap.int_cols,
+                int_staged,
+                k,
+                row,
+                v,
+                guard,
+                schema_changed,
+            );
         }
         for (k, v) in entity.attributes.iter() {
-            stage_col_update(&mut snap.str_cols, str_staged, k, row, v.clone(), guard);
+            stage_col_update(
+                &mut snap.str_cols,
+                str_staged,
+                k,
+                row,
+                v.clone(),
+                guard,
+                schema_changed,
+            );
         }
         for (k, v) in entity.attributes_blob.iter() {
-            stage_col_update(&mut snap.blob_cols, blob_staged, k, row, v.clone(), guard);
+            stage_col_update(
+                &mut snap.blob_cols,
+                blob_staged,
+                k,
+                row,
+                v.clone(),
+                guard,
+                schema_changed,
+            );
         }
     }
 
@@ -742,27 +982,29 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
         Ok(true)
     }
 
-    /// Reads the complete in-memory [`EntityData`] row for `entity_id` if resident in RAM.
-    pub fn snapshot_entity(&self, entity_id: usize) -> Option<EntityData> {
-        let mut part = self.collector.domain().register()?;
-        let guard = part.pin();
-        let snap = self.snapshot.load(&guard);
+    /// Reads the complete in-memory [`EntityData`] row for `entity_id` under an active [`QsbrGuard`].
+    pub fn snapshot_entity_guarded(
+        &self,
+        entity_id: usize,
+        guard: &QsbrGuard<'_, MAX_THREADS>,
+    ) -> Option<EntityData> {
+        let snap = self.snapshot.load(guard);
         let &row = snap.entity_to_row.get(&entity_id)?;
         let mut attrs_int = crate::core::commands::Attributes::new();
         for (name, arr) in &snap.int_cols {
-            if let Some(&v) = arr.load(&guard).get(row) {
+            if let Some(&v) = arr.load(guard).get(row) {
                 attrs_int.insert(name.clone(), v);
             }
         }
         let mut attrs_str = crate::core::commands::Attributes::new();
         for (name, arr) in &snap.str_cols {
-            if let Some(v) = arr.load(&guard).get(row) {
+            if let Some(v) = arr.load(guard).get(row) {
                 attrs_str.insert(name.clone(), v.clone());
             }
         }
         let mut attrs_blob = crate::core::commands::Attributes::new();
         for (name, arr) in &snap.blob_cols {
-            if let Some(v) = arr.load(&guard).get(row) {
+            if let Some(v) = arr.load(guard).get(row) {
                 attrs_blob.insert(name.clone(), v.clone());
             }
         }
@@ -772,6 +1014,13 @@ impl<const MAX_THREADS: usize> TableEngine<MAX_THREADS> {
             attributes_int: attrs_int,
             attributes_blob: attrs_blob,
         })
+    }
+
+    /// Reads the complete in-memory [`EntityData`] row for `entity_id` if resident in RAM.
+    pub fn snapshot_entity(&self, entity_id: usize) -> Option<EntityData> {
+        let mut part = self.collector.domain().register()?;
+        let guard = part.pin();
+        self.snapshot_entity_guarded(entity_id, &guard)
     }
 
     /// Atomically replaces the entire table state from a pre-built snapshot (used by columnar restore).

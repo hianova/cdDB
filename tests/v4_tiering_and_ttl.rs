@@ -178,3 +178,33 @@ fn ttl_entity_cache_4_thread_concurrency() {
     let _ = cache.sweep_expired(700, &main_h);
     assert_eq!(cache.next_deadline_tick(), None);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn v5_compressed_warm_store_rcu_concurrent_reads() {
+    let n = if cfg!(miri) { 64usize } else { 4096usize };
+    let vals: Vec<u32> = (0..n).map(|i| 5_000 + ((i as u32) & 63)).collect();
+    let store = Arc::new(CompressedWarmStore::new());
+    let (raw_b, comp_b) = store.publish_u32_column(String::from("warm_col"), &vals);
+    assert!(raw_b > comp_b);
+
+    let threads = if cfg!(miri) { 2 } else { 4 };
+    let reads = if cfg!(miri) { 32 } else { 2_000 };
+    std::thread::scope(|s| {
+        for tid in 0..threads {
+            let st = Arc::clone(&store);
+            s.spawn(move || {
+                let mut rh = st.read_handle().unwrap();
+                for step in 0..reads {
+                    let idx = (tid * 17 + step) % n;
+                    let expected = 5_000 + ((idx as u32) & 63);
+                    assert_eq!(rh.get_u32_at("warm_col", idx), Some(expected));
+                }
+            });
+        }
+    });
+
+    assert_eq!(store.stats().pages, 1);
+    assert!(store.remove_concurrent("warm_col"));
+    assert_eq!(store.len(), 0);
+}

@@ -15,15 +15,14 @@ use crate::cache::{
 };
 #[cfg(feature = "dualcache-ff")]
 use dualcache_ff::ColdTierStats;
-#[cfg(feature = "dualcache-ff")]
-use no_std_tool::sync::SpinMutex;
+use no_std_tool::QsbrParticipant;
 use crate::core::column::TableEngine;
 use crate::core::commands::{Attributes, ColumnValue, EntityData, WriteCommand, AHashMap};
 use crate::core::dsl::{QueryParseError, parse_query};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
 use crate::io::columnar_snapshot::ColumnarSnapshotWriter;
 use crate::io::platform::FileSystem;
-use crate::io::storage::{Storage, collect_storage_ops, recover_into_table};
+use crate::io::storage::{Storage, collect_storage_op_refs, recover_into_table};
 use crate::io::wal::{MemoryWal, NoopWal, WalProvider};
 #[cfg(feature = "std")]
 use crate::io::wal::{StdWal, WalMode};
@@ -38,9 +37,98 @@ pub struct EmbeddedDb<const MAX_THREADS: usize = 64> {
     #[cfg(feature = "dualcache-ff")]
     ttl_cache: Arc<TtlEntityCache<MAX_THREADS>>,
     #[cfg(feature = "dualcache-ff")]
-    warm_store: SpinMutex<CompressedWarmStore>,
+    warm_store: CompressedWarmStore<MAX_THREADS>,
     #[cfg(feature = "dualcache-ff")]
     partition_id: u32,
+}
+
+/// Reusable thread-local read handle on [`EmbeddedDb`] avoiding per-call QSBR registration.
+pub struct ReadHandle<'db, const MAX_THREADS: usize = 64> {
+    db: &'db EmbeddedDb<MAX_THREADS>,
+    part: QsbrParticipant<'db, MAX_THREADS>,
+    scratch_u32: Vec<u32>,
+}
+
+impl<'db, const MAX_THREADS: usize> ReadHandle<'db, MAX_THREADS> {
+    #[inline]
+    pub fn get_int(&mut self, entity_id: usize, attr: &str) -> Option<u32> {
+        let guard = self.part.pin();
+        let snap = self.db.table.load_snapshot(&guard);
+        let &row = snap.entity_to_row.get(&entity_id)?;
+        snap.int_cols.get(attr)?.load(&guard).get(row).copied()
+    }
+
+    #[inline]
+    pub fn get_str(&mut self, entity_id: usize, attr: &str) -> Option<String> {
+        let guard = self.part.pin();
+        let snap = self.db.table.load_snapshot(&guard);
+        let &row = snap.entity_to_row.get(&entity_id)?;
+        snap.str_cols.get(attr)?.load(&guard).get(row).cloned()
+    }
+
+    #[inline]
+    pub fn get_str_with<R>(
+        &mut self,
+        entity_id: usize,
+        attr: &str,
+        f: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
+        let guard = self.part.pin();
+        let snap = self.db.table.load_snapshot(&guard);
+        let &row = snap.entity_to_row.get(&entity_id)?;
+        let s = snap.str_cols.get(attr)?.load(&guard).get(row)?;
+        Some(f(s.as_str()))
+    }
+
+    #[inline]
+    pub fn get_blob(&mut self, entity_id: usize, attr: &str) -> Option<Vec<u8>> {
+        let guard = self.part.pin();
+        let snap = self.db.table.load_snapshot(&guard);
+        let &row = snap.entity_to_row.get(&entity_id)?;
+        snap.blob_cols.get(attr)?.load(&guard).get(row).cloned()
+    }
+
+    #[inline]
+    pub fn get_entity(&mut self, entity_id: usize) -> Option<EntityData> {
+        let ram = {
+            let guard = self.part.pin();
+            self.db.table.snapshot_entity_guarded(entity_id, &guard)
+        };
+        ram.or_else(|| self.db.storage.read_entity(entity_id))
+    }
+
+    /// Wait-free O(1) warm-tier lookup sharing this handle's QSBR participant (zero re-registration).
+    #[cfg(feature = "dualcache-ff")]
+    #[inline]
+    pub fn get_warm_u32_at(&mut self, attr: &str, idx: usize) -> Option<u32> {
+        let guard = self.part.pin();
+        self.db.warm_store.get_u32_at_guarded(attr, idx, &guard)
+    }
+
+    /// Executes a batch of [`QueryNode`]s reusing this handle's QSBR registration and scratch buffer.
+    #[inline]
+    pub fn execute_batch(&mut self, nodes: &[QueryNode<'_>], cb: impl FnMut(QueryResult<'_>)) {
+        let guard = self.part.pin();
+        QuerySession::execute_batch_with_scratch(
+            &guard,
+            &self.db.table,
+            &mut self.scratch_u32,
+            nodes,
+            cb,
+        );
+    }
+
+    /// Parses and executes a `cdDB` text query reusing this handle's QSBR registration.
+    #[inline]
+    pub fn query(
+        &mut self,
+        dsl: &str,
+        cb: impl FnMut(QueryResult<'_>),
+    ) -> Result<(), QueryParseError> {
+        let nodes = parse_query(dsl)?;
+        self.execute_batch(&nodes, cb);
+        Ok(())
+    }
 }
 
 impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
@@ -92,6 +180,9 @@ impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
         #[cfg(not(feature = "dualcache-ff"))]
         let _ = partition_id;
 
+        #[cfg(feature = "dualcache-ff")]
+        let warm_store = CompressedWarmStore::with_collector(Arc::clone(table.collector()));
+
         Ok(Self {
             table,
             storage,
@@ -101,9 +192,20 @@ impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
             #[cfg(feature = "dualcache-ff")]
             ttl_cache: Arc::new(TtlEntityCache::new(cache_config)),
             #[cfg(feature = "dualcache-ff")]
-            warm_store: SpinMutex::new(CompressedWarmStore::new()),
+            warm_store,
             #[cfg(feature = "dualcache-ff")]
             partition_id,
+        })
+    }
+
+    /// Registers a reusable [`ReadHandle`] for this thread, eliminating per-call QSBR registration.
+    #[inline]
+    pub fn read_handle(&self) -> Option<ReadHandle<'_, MAX_THREADS>> {
+        let part = self.table.collector().domain().register()?;
+        Some(ReadHandle {
+            db: self,
+            part,
+            scratch_u32: Vec::new(),
         })
     }
 
@@ -130,10 +232,9 @@ impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
         if cmds.is_empty() {
             return Ok(());
         }
-        let cmd_refs: Vec<&WriteCommand> = cmds.iter().collect();
-        self.wal.append_batch(&cmd_refs)?;
-        let (upserts, deletes) = collect_storage_ops(cmds);
-        self.storage.append_ops(&upserts, &deletes)?;
+        self.wal.append_slice(cmds)?;
+        let (upserts, deletes) = collect_storage_op_refs(cmds);
+        self.storage.append_op_refs(&upserts, &deletes)?;
         self.table.apply_batch(cmds).map_err(String::from)
     }
 
@@ -172,6 +273,33 @@ impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
         Some(disk_entity)
     }
 
+    /// Zero-`Arc::clone` tiered lookup invoking `f(&EntityData)` in-place via `DualCacheFF::get_with`.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn get_entity_tiered_with<R>(
+        &self,
+        entity_id: usize,
+        cache_handle: &ColdCacheHandle<MAX_THREADS>,
+        f: impl FnOnce(&EntityData) -> R,
+    ) -> Option<R> {
+        if let Some(in_ram) = self.table.snapshot_entity(entity_id) {
+            return Some(f(&in_ram));
+        }
+        let mut f_opt = Some(f);
+        if let Some(res) =
+            self.cold_cache
+                .get_with(self.partition_id, entity_id, cache_handle, |ent| {
+                    f_opt.take().map(|cb| cb(ent))
+                })
+        {
+            return res;
+        }
+        let disk_entity = Arc::new(self.storage.read_entity(entity_id)?);
+        let out = f_opt.take().map(|cb| cb(&disk_entity));
+        self.cold_cache
+            .insert(self.partition_id, disk_entity, cache_handle);
+        out
+    }
+
     /// Direct cold/RAM lookup without `DualCacheFF`.
     pub fn get_entity(&self, entity_id: usize) -> Option<EntityData> {
         self.table
@@ -180,33 +308,18 @@ impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
     }
 
     pub fn get_int(&self, entity_id: usize, attr: &str) -> Option<u32> {
-        let mut part = self.table.collector().domain().register()?;
-        let mut sess = QuerySession::new(&mut part, &self.table);
-        let mut out = None;
-        sess.execute_batch(&[QueryNode::Get { entity_id, attr }], |res| {
-            out = res.as_int();
-        });
-        out
+        let mut h = self.read_handle()?;
+        h.get_int(entity_id, attr)
     }
 
     pub fn get_str(&self, entity_id: usize, attr: &str) -> Option<String> {
-        let mut part = self.table.collector().domain().register()?;
-        let mut sess = QuerySession::new(&mut part, &self.table);
-        let mut out = None;
-        sess.execute_batch(&[QueryNode::Get { entity_id, attr }], |res| {
-            out = res.as_str().map(String::from);
-        });
-        out
+        let mut h = self.read_handle()?;
+        h.get_str(entity_id, attr)
     }
 
     pub fn get_blob(&self, entity_id: usize, attr: &str) -> Option<Vec<u8>> {
-        let mut part = self.table.collector().domain().register()?;
-        let mut sess = QuerySession::new(&mut part, &self.table);
-        let mut out = None;
-        sess.execute_batch(&[QueryNode::Get { entity_id, attr }], |res| {
-            out = res.as_blob().map(|b| b.to_vec());
-        });
-        out
+        let mut h = self.read_handle()?;
+        h.get_blob(entity_id, attr)
     }
 
     /// Executes a batch of query nodes under a single QSBR critical-section pin.
@@ -278,41 +391,32 @@ impl<const MAX_THREADS: usize> EmbeddedDb<MAX_THREADS> {
         self.ttl_cache.sweep_expired(now_tick, handle)
     }
 
-    #[cfg(feature = "dualcache-ff")]
-    fn lock_warm_store(&self) -> no_std_tool::sync::SpinMutexGuard<'_, CompressedWarmStore> {
-        loop {
-            if let Ok(g) = self.warm_store.lock() {
-                return g;
-            }
-            #[cfg(feature = "std")]
-            std::thread::yield_now();
-        }
-    }
-
     /// Compresses all live values of an integer column into the warm bit-packed tier (`BitPackedU64Page`).
     #[cfg(feature = "dualcache-ff")]
     pub fn compress_u32_column_to_warm(&self, attr: &str) -> Option<(usize, usize)> {
-        let mut part = self.table.collector().domain().register()?;
-        let guard = part.pin();
-        let snap = self.table.load_snapshot(&guard);
-        let col_arr = snap.int_cols.get(attr)?;
-        let vals = col_arr.load(&guard).collect_valid();
-        let mut store = self.lock_warm_store();
-        Some(store.store_u32_column(String::from(attr), &vals))
+        let vals = {
+            let mut part = self.table.collector().domain().register()?;
+            let guard = part.pin();
+            let snap = self.table.load_snapshot(&guard);
+            let col_arr = snap.int_cols.get(attr)?;
+            col_arr.load(&guard).collect_valid()
+        };
+        Some(
+            self.warm_store
+                .publish_u32_column(String::from(attr), &vals),
+        )
     }
 
     /// Reads one `u32` element from the compressed warm column store in O(1) without decoding the page.
     #[cfg(feature = "dualcache-ff")]
     pub fn get_warm_u32_at(&self, attr: &str, idx: usize) -> Option<u32> {
-        let store = self.lock_warm_store();
-        store.get_u32_at(attr, idx)
+        self.warm_store.get_u32_at(attr, idx)
     }
 
     /// Returns compression and accounting metrics for the warm compressed column store.
     #[cfg(feature = "dualcache-ff")]
     pub fn warm_store_stats(&self) -> ColdTierStats {
-        let store = self.lock_warm_store();
-        store.stats()
+        self.warm_store.stats()
     }
 
     /// Flushes WAL, compacts `entities.bin`, and truncates the consumed WAL log.

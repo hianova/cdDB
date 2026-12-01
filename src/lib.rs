@@ -1,9 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! `cd_db` v4 — Hardware-affinity DOD columnar + WAL tiered storage engine.
+//! `cd_db` v5 — Hardware-affinity DOD columnar + WAL tiered storage engine.
 //!
 //! Built strictly with `#![forbid(unsafe_code)]`, delegating all QSBR reclamation,
-//! `RcuCell`, `BoundedQueue`, NEON/AVX2 SIMD scans, and `DualCacheFF` v5 caching
+//! `RcuCell`, `BoundedQueue`, NEON/AVX2 SIMD scans, and `DualCacheFF` caching
 //! cleanly to `no_std_tool` and `dualcache-ff`.
 
 extern crate alloc;
@@ -19,7 +19,7 @@ pub mod io;
 #[cfg(feature = "dualcache-ff")]
 pub use cache::{
     CacheConfig, ColdCache, ColdCacheHandle, CompressedWarmStore, TtlEntityCache,
-    TtlEntityCacheHandle,
+    TtlEntityCacheHandle, WarmReadHandle,
 };
 #[cfg(feature = "dualcache-ff")]
 pub use dualcache_ff::ColdTierStats;
@@ -44,7 +44,7 @@ pub use crate::core::dsl::{CddbFieldCodec, QueryParseError, parse_query};
 pub use crate::core::query::{QueryNode, QueryResult, QuerySession};
 #[cfg(feature = "std")]
 pub use crate::engine::dispatcher::{CdDBDispatcher, DbMetrics, PartitionMetrics, PartitionWriter};
-pub use crate::engine::embedded::{EmbeddedDb, entity_with_int};
+pub use crate::engine::embedded::{EmbeddedDb, ReadHandle, entity_with_int};
 pub use crate::io::columnar_snapshot::{
     ColumnKind, ColumnMeta, ColumnarSnapshotReader, ColumnarSnapshotWriter, write_entities_snapshot,
 };

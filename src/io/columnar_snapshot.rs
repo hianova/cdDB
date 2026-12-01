@@ -8,7 +8,10 @@ use alloc::vec::Vec;
 use no_std_tool::QsbrCollector;
 
 use crate::core::codec::{crc32_ieee, read_bytes, read_u32, read_u64};
-use crate::core::column::{ColumnArray, ColumnData, ColumnPage, TableEngine, TableSnapshot};
+use crate::core::column::{
+    ColumnArray, ColumnData, ColumnPage, PagedRowToEntity, ShardedEntityIndex, TableEngine,
+    TableSnapshot,
+};
 use crate::core::commands::{AHashMap, EntityData, new_ahash_map_with_capacity};
 use crate::core::dict::DictColumn;
 use crate::io::platform::FileSystem;
@@ -124,25 +127,25 @@ fn decode_paged_bytes_column<T: Default + Clone>(
 
 fn encode_row_dir<const M: usize>(snap: &TableSnapshot<M>, out: &mut Vec<u8>) {
     out.extend_from_slice(&(snap.entity_to_row.len() as u64).to_le_bytes());
-    for (&eid, &row) in &snap.entity_to_row {
+    for (&eid, &row) in snap.entity_to_row.iter() {
         out.extend_from_slice(&(eid as u64).to_le_bytes());
         out.extend_from_slice(&(row as u64).to_le_bytes());
     }
     out.extend_from_slice(&(snap.row_to_entity.len() as u64).to_le_bytes());
-    for slot in &snap.row_to_entity {
+    for slot in snap.row_to_entity.iter() {
         let encoded = slot.map_or(u64::MAX, |eid| eid as u64);
         out.extend_from_slice(&encoded.to_le_bytes());
     }
     out.extend_from_slice(&(snap.free_rows.len() as u64).to_le_bytes());
-    for &r in &snap.free_rows {
+    for &r in snap.free_rows.iter() {
         out.extend_from_slice(&(r as u64).to_le_bytes());
     }
 }
 
 struct RowDirData {
-    entity_to_row: AHashMap<usize, usize>,
-    row_to_entity: Vec<Option<usize>>,
-    free_rows: Vec<usize>,
+    entity_to_row: ShardedEntityIndex,
+    row_to_entity: PagedRowToEntity,
+    free_rows: Arc<Vec<usize>>,
 }
 
 fn decode_row_dir(buf: &[u8]) -> Option<RowDirData> {
@@ -151,7 +154,7 @@ fn decode_row_dir(buf: &[u8]) -> Option<RowDirData> {
     if map_len.saturating_mul(16) > buf.len().saturating_sub(pos) {
         return None;
     }
-    let mut entity_to_row = new_ahash_map_with_capacity(map_len);
+    let mut entity_to_row = ShardedEntityIndex::new();
     for _ in 0..map_len {
         let eid = read_u64(buf, &mut pos)? as usize;
         let row = read_u64(buf, &mut pos)? as usize;
@@ -162,7 +165,7 @@ fn decode_row_dir(buf: &[u8]) -> Option<RowDirData> {
     if r2e_len.saturating_mul(8) > buf.len().saturating_sub(pos) {
         return None;
     }
-    let mut row_to_entity = Vec::with_capacity(r2e_len);
+    let mut row_to_entity = PagedRowToEntity::new();
     for _ in 0..r2e_len {
         let raw = read_u64(buf, &mut pos)?;
         row_to_entity.push(if raw == u64::MAX {
@@ -186,7 +189,7 @@ fn decode_row_dir(buf: &[u8]) -> Option<RowDirData> {
     Some(RowDirData {
         entity_to_row,
         row_to_entity,
-        free_rows,
+        free_rows: Arc::new(free_rows),
     })
 }
 
@@ -310,7 +313,8 @@ impl ColumnarSnapshotWriter {
         let dir_crc = crc32_ieee(&dir_payload);
         let dir_len = (4 + dir_payload.len()) as u32;
 
-        let mut out = self.image.clone();
+        let mut out = Vec::with_capacity(self.image.len() + 4 + dir_payload.len());
+        out.extend_from_slice(&self.image);
         out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
         out[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         out[8..16].copy_from_slice(&dir_offset.to_le_bytes());

@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use no_std_tool::simd::CmpOp;
 use no_std_tool::{QsbrGuard, QsbrParticipant};
 
-use crate::core::column::{AggregateOp, AggregateOutput, TableEngine};
+use crate::core::column::{
+    AggregateOp, AggregateOutput, ColumnData, TableEngine, TableSnapshot,
+};
 
 /// Declarative query node evaluated under a single [`QuerySession`] QSBR pin.
 #[derive(Clone, Debug)]
@@ -111,6 +113,59 @@ impl<'a> QueryResult<'a> {
     }
 }
 
+enum CachedCol<'a> {
+    Int(&'a ColumnData<u32>),
+    Str(&'a ColumnData<String>),
+    Blob(&'a ColumnData<Vec<u8>>),
+}
+
+#[inline(always)]
+fn attr_matches(cached: &str, attr: &str) -> bool {
+    (cached.len() == attr.len() && core::ptr::eq(cached.as_ptr(), attr.as_ptr()))
+        || cached == attr
+}
+
+#[inline]
+fn resolve_col<'g, const MAX_THREADS: usize>(
+    snap: &'g TableSnapshot<MAX_THREADS>,
+    guard: &'g QsbrGuard<'_, MAX_THREADS>,
+    attr: &str,
+) -> Option<CachedCol<'g>> {
+    if let Some(arr) = snap.int_cols.get(attr) {
+        return Some(CachedCol::Int(arr.load(guard)));
+    }
+    if let Some(arr) = snap.str_cols.get(attr) {
+        return Some(CachedCol::Str(arr.load(guard)));
+    }
+    if let Some(arr) = snap.blob_cols.get(attr) {
+        return Some(CachedCol::Blob(arr.load(guard)));
+    }
+    None
+}
+
+#[inline]
+fn resolve_int_col<'g, const MAX_THREADS: usize>(
+    snap: &'g TableSnapshot<MAX_THREADS>,
+    guard: &'g QsbrGuard<'_, MAX_THREADS>,
+    attr: &str,
+    cached_attr: &mut &'g str,
+    cached_col: &mut Option<CachedCol<'g>>,
+) -> Option<&'g ColumnData<u32>> {
+    if let Some(CachedCol::Int(col)) = *cached_col
+        && attr_matches(cached_attr, attr)
+    {
+        return Some(col);
+    }
+    let arr = snap.int_cols.get(attr)?;
+    let col = arr.load(guard);
+    *cached_attr = snap
+        .int_cols
+        .get_key_value(attr)
+        .map_or("", |(k, _)| k.as_str());
+    *cached_col = Some(CachedCol::Int(col));
+    Some(col)
+}
+
 /// Wait-free query session pinning the calling thread once across all nodes in a batch.
 pub struct QuerySession<'p, 't, const MAX_THREADS: usize> {
     guard: QsbrGuard<'p, MAX_THREADS>,
@@ -132,50 +187,100 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
     }
 
     #[inline]
-    fn get_attr<'s>(&'s self, entity_id: usize, attr: &str) -> QueryResult<'s>
-    where
-        'p: 's,
-    {
-        let snap = self.table.load_snapshot(&self.guard);
-        let Some(&row) = snap.entity_to_row.get(&entity_id) else {
-            return QueryResult::None;
-        };
-        if let Some(arr) = snap.int_cols.get(attr)
-            && let Some(&v) = arr.load(&self.guard).get(row)
-        {
-            return QueryResult::Int(v);
-        }
-        if let Some(arr) = snap.str_cols.get(attr)
-            && let Some(s) = arr.load(&self.guard).get(row)
-        {
-            return QueryResult::Str(s.as_str());
-        }
-        if let Some(arr) = snap.blob_cols.get(attr)
-            && let Some(b) = arr.load(&self.guard).get(row)
-        {
-            return QueryResult::Blob(b.as_slice());
-        }
-        QueryResult::None
-    }
+    pub(crate) fn execute_batch_with_scratch(
+        guard: &QsbrGuard<'_, MAX_THREADS>,
+        table: &TableEngine<MAX_THREADS>,
+        scratch_u32: &mut Vec<u32>,
+        nodes: &[QueryNode<'_>],
+        mut cb: impl FnMut(QueryResult<'_>),
+    ) {
+        let snap = table.load_snapshot(guard);
+        let mut cached_attr: &str = "";
+        let mut cached_col: Option<CachedCol<'_>> = None;
 
-    /// Executes a batch of [`QueryNode`]s under the active QSBR pin, streaming results to `cb`.
-    pub fn execute_batch(&mut self, nodes: &[QueryNode<'_>], mut cb: impl FnMut(QueryResult<'_>)) {
         for node in nodes {
             match node {
                 QueryNode::Get { entity_id, attr } => {
-                    cb(self.get_attr(*entity_id, attr));
+                    let Some(&row) = snap.entity_to_row.get(entity_id) else {
+                        cb(QueryResult::None);
+                        continue;
+                    };
+                    let col_opt = if cached_col.is_some() && attr_matches(cached_attr, attr) {
+                        cached_col.as_ref()
+                    } else {
+                        cached_col = resolve_col(snap, guard, attr);
+                        cached_attr = if cached_col.is_some() {
+                            snap.int_cols
+                                .get_key_value(*attr)
+                                .map(|(k, _)| k.as_str())
+                                .or_else(|| {
+                                    snap.str_cols
+                                        .get_key_value(*attr)
+                                        .map(|(k, _)| k.as_str())
+                                })
+                                .or_else(|| {
+                                    snap.blob_cols
+                                        .get_key_value(*attr)
+                                        .map(|(k, _)| k.as_str())
+                                })
+                                .unwrap_or("")
+                        } else {
+                            ""
+                        };
+                        cached_col.as_ref()
+                    };
+                    match col_opt {
+                        Some(CachedCol::Int(c)) => {
+                            if let Some(&v) = c.get(row) {
+                                cb(QueryResult::Int(v));
+                            } else {
+                                cb(QueryResult::None);
+                            }
+                        }
+                        Some(CachedCol::Str(c)) => {
+                            if let Some(s) = c.get(row) {
+                                cb(QueryResult::Str(s.as_str()));
+                            } else {
+                                cb(QueryResult::None);
+                            }
+                        }
+                        Some(CachedCol::Blob(c)) => {
+                            if let Some(b) = c.get(row) {
+                                cb(QueryResult::Blob(b.as_slice()));
+                            } else {
+                                cb(QueryResult::None);
+                            }
+                        }
+                        None => cb(QueryResult::None),
+                    }
                 }
                 QueryNode::Link {
                     from_entity_id,
                     link_attr,
                     target_attr,
                 } => {
-                    let target_id = match self.get_attr(*from_entity_id, link_attr) {
-                        QueryResult::Int(id) => Some(id as usize),
-                        _ => None,
-                    };
-                    if let Some(tid) = target_id {
-                        cb(self.get_attr(tid, target_attr));
+                    let target_id = snap
+                        .entity_to_row
+                        .get(from_entity_id)
+                        .and_then(|&row| snap.int_cols.get(*link_attr)?.load(guard).get(row))
+                        .map(|&id| id as usize);
+                    if let Some(tid) = target_id
+                        && let Some(&trow) = snap.entity_to_row.get(&tid)
+                    {
+                        match resolve_col(snap, guard, target_attr) {
+                            Some(CachedCol::Int(c)) => {
+                                cb(c.get(trow).map_or(QueryResult::None, |&v| QueryResult::Int(v)));
+                            }
+                            Some(CachedCol::Str(c)) => {
+                                cb(c.get(trow)
+                                    .map_or(QueryResult::None, |s| QueryResult::Str(s.as_str())));
+                            }
+                            Some(CachedCol::Blob(c)) => {
+                                cb(c.get(trow)
+                                    .map_or(QueryResult::None, |b| QueryResult::Blob(b.as_slice())));
+                            }
+                            None => cb(QueryResult::None),
+                        }
                     } else {
                         cb(QueryResult::None);
                     }
@@ -185,42 +290,42 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                     attr,
                     len,
                 } => {
-                    self.scratch_u32.clear();
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let col = arr.load(&self.guard);
+                    scratch_u32.clear();
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
                         for offset in 0..*len {
                             let eid = entity_id.saturating_add(offset);
                             if let Some(&row) = snap.entity_to_row.get(&eid)
                                 && let Some(&v) = col.get(row)
                             {
-                                self.scratch_u32.push(v);
+                                scratch_u32.push(v);
                             }
                         }
-                        if self.scratch_u32.is_empty() {
+                        if scratch_u32.is_empty() {
                             cb(QueryResult::None);
                         } else {
-                            cb(QueryResult::IntList(&self.scratch_u32));
+                            cb(QueryResult::IntList(scratch_u32));
                         }
                     } else {
                         cb(QueryResult::None);
                     }
                 }
                 QueryNode::Scan { attr } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let col = arr.load(&self.guard);
-                        self.scratch_u32.clear();
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        scratch_u32.clear();
                         for page in col.pages() {
                             for (idx, val) in page.data.iter().enumerate() {
                                 if page.is_valid(idx) {
-                                    self.scratch_u32.push(*val);
+                                    scratch_u32.push(*val);
                                 }
                             }
                         }
-                        cb(QueryResult::IntList(&self.scratch_u32));
+                        cb(QueryResult::IntList(scratch_u32));
                     } else if let Some(arr) = snap.str_cols.get(*attr) {
-                        let col = arr.load(&self.guard);
+                        let col = arr.load(guard);
                         let mut out = Vec::new();
                         for page in col.pages() {
                             for (idx, val) in page.data.iter().enumerate() {
@@ -231,7 +336,7 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                         }
                         cb(QueryResult::StrList(out));
                     } else if let Some(arr) = snap.blob_cols.get(*attr) {
-                        let col = arr.load(&self.guard);
+                        let col = arr.load(guard);
                         let mut out = Vec::new();
                         for page in col.pages() {
                             for (idx, val) in page.data.iter().enumerate() {
@@ -246,11 +351,11 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                     }
                 }
                 QueryNode::FilterGt { attr, threshold } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let col = arr.load(&self.guard);
-                        let _ = col.filter_gt_into(*threshold, &mut self.scratch_u32);
-                        cb(QueryResult::IntList(&self.scratch_u32));
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        let _ = col.filter_gt_into(*threshold, scratch_u32);
+                        cb(QueryResult::IntList(scratch_u32));
                     } else {
                         cb(QueryResult::None);
                     }
@@ -260,20 +365,20 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                     op,
                     threshold,
                 } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let col = arr.load(&self.guard);
-                        let _ = col.filter_cmp_into(*op, *threshold, &mut self.scratch_u32);
-                        cb(QueryResult::IntList(&self.scratch_u32));
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        let _ = col.filter_cmp_into(*op, *threshold, scratch_u32);
+                        cb(QueryResult::IntList(scratch_u32));
                     } else {
                         cb(QueryResult::None);
                     }
                 }
                 QueryNode::CountGt { attr, threshold } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let cnt = arr.load(&self.guard).count_gt(*threshold);
-                        cb(QueryResult::Count(cnt));
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        cb(QueryResult::Count(col.count_gt(*threshold)));
                     } else {
                         cb(QueryResult::None);
                     }
@@ -283,19 +388,19 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                     op,
                     threshold,
                 } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let cnt = arr.load(&self.guard).count_cmp(*op, *threshold);
-                        cb(QueryResult::Count(cnt));
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        cb(QueryResult::Count(col.count_cmp(*op, *threshold)));
                     } else {
                         cb(QueryResult::None);
                     }
                 }
                 QueryNode::SumGt { attr, threshold } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let sum = arr.load(&self.guard).sum_gt(*threshold);
-                        cb(QueryResult::IntSum(sum));
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        cb(QueryResult::IntSum(col.sum_gt(*threshold)));
                     } else {
                         cb(QueryResult::None);
                     }
@@ -305,18 +410,19 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                     op,
                     threshold,
                 } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        let sum = arr.load(&self.guard).sum_cmp(*op, *threshold);
-                        cb(QueryResult::IntSum(sum));
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        cb(QueryResult::IntSum(col.sum_cmp(*op, *threshold)));
                     } else {
                         cb(QueryResult::None);
                     }
                 }
                 QueryNode::Aggregate { attr, op } => {
-                    let snap = self.table.load_snapshot(&self.guard);
-                    if let Some(arr) = snap.int_cols.get(*attr) {
-                        match arr.load(&self.guard).aggregate(*op) {
+                    if let Some(col) =
+                        resolve_int_col(snap, guard, attr, &mut cached_attr, &mut cached_col)
+                    {
+                        match col.aggregate(*op) {
                             Some(AggregateOutput::Sum(v)) => cb(QueryResult::IntSum(v)),
                             Some(AggregateOutput::Avg(v)) => cb(QueryResult::IntAvg(v)),
                             Some(AggregateOutput::Min(v)) => cb(QueryResult::IntMin(v)),
@@ -330,5 +436,16 @@ impl<'p, 't, const MAX_THREADS: usize> QuerySession<'p, 't, MAX_THREADS> {
                 }
             }
         }
+    }
+
+    /// Executes a batch of [`QueryNode`]s under the active QSBR pin, streaming results to `cb`.
+    pub fn execute_batch(&mut self, nodes: &[QueryNode<'_>], cb: impl FnMut(QueryResult<'_>)) {
+        Self::execute_batch_with_scratch(
+            &self.guard,
+            self.table,
+            &mut self.scratch_u32,
+            nodes,
+            cb,
+        );
     }
 }

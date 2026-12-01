@@ -28,7 +28,7 @@ use crate::core::commands::{AHashMap, PartitionCommand, WriteCommand, new_ahash_
 use crate::core::dsl::{QueryParseError, parse_query};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
 use crate::io::platform::{FileSystem, MemoryFs, StdFs};
-use crate::io::storage::{Storage, collect_storage_ops, recover_into_table};
+use crate::io::storage::{Storage, collect_storage_op_refs, recover_into_table};
 use crate::io::wal::{MemoryWal, NoopWal, StdWal, WalMode, WalProvider};
 
 #[derive(Clone, Debug)]
@@ -321,10 +321,9 @@ impl<const MAX_THREADS: usize> CdDBDispatcher<MAX_THREADS> {
                     || !flush_signals.is_empty();
 
                 if !batch_cmds.is_empty() {
-                    let refs: Vec<&WriteCommand> = batch_cmds.iter().collect();
-                    let _ = wal.append_batch(&refs);
-                    let (upserts, deletes) = collect_storage_ops(&batch_cmds);
-                    let _ = storage_bg.append_ops(&upserts, &deletes);
+                    let _ = wal.append_slice(&batch_cmds);
+                    let (upserts, deletes) = collect_storage_op_refs(&batch_cmds);
+                    let _ = storage_bg.append_op_refs(&upserts, &deletes);
                     let _ = table_bg.apply_batch(&batch_cmds);
                     batch_cmds.clear();
                     if let Some(interval) = group_interval {

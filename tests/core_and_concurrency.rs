@@ -214,6 +214,7 @@ fn embedded_db_cold_eviction_and_dualcache_promotion() {
     // First cold lookup reads from Storage and populates DualCacheFF.
     let e1 = db.get_entity_tiered(5, &cache_h).unwrap();
     assert_eq!(e1.attributes_int.get("score").copied(), Some(500));
+    cache_h.flush_stats();
     let misses_before = db.cold_cache().stats().misses;
     assert!(misses_before >= 1);
 
@@ -222,8 +223,13 @@ fn embedded_db_cold_eviction_and_dualcache_promotion() {
         let cached = db.get_entity_tiered(5, &cache_h).unwrap();
         assert_eq!(cached.attributes.get("name").map(String::as_str), Some("hero_5"));
     }
+    assert_eq!(
+        db.get_entity_tiered_with(5, &cache_h, |e| e.attributes_int.get("score").copied()),
+        Some(Some(500))
+    );
+    cache_h.flush_stats();
     let stats = db.cold_cache().stats();
-    assert!(stats.total_hits() >= 8);
+    assert!(stats.total_hits() >= 9);
     assert_eq!(stats.misses, misses_before);
 }
 
@@ -663,4 +669,113 @@ fn schema_macro_query_macro_and_text_dsl() {
             .unwrap();
         assert_eq!(got.as_deref(), Some("Fracton Dipoles"));
     }
+}
+
+#[test]
+fn v5_read_handle_aggregates_and_sharded_cow_directory() {
+    let fs = Arc::new(MemoryFs::new());
+    let db = EmbeddedDb::<16>::open_memory("v5_cow_mem", fs, true).unwrap();
+
+    let rows = if cfg!(miri) { 64usize } else { 5_000usize };
+    let batch: Vec<EntityData> = (0..rows)
+        .map(|i| {
+            let mut e = entity_with_int(i, "score", ((i * 13 + 7) % 1000) as u32);
+            e.insert_str("tag", format!("t{}", i % 17));
+            e
+        })
+        .collect();
+    db.batch_insert(batch).unwrap();
+
+    // In-place updates (skip TableSnapshot swap) + deletes + new inserts across shards/pages.
+    for i in (0..rows).step_by(10) {
+        db.insert_entity(entity_with_int(i, "score", 999)).unwrap();
+    }
+    db.delete(5).unwrap();
+    db.delete(if cfg!(miri) { 33 } else { 4100 }).unwrap();
+    db.insert_entity(entity_with_int(rows + 100, "score", 1234))
+        .unwrap();
+
+    // Reusable ReadHandle avoids per-call QSBR registration.
+    let mut rh = db.read_handle().unwrap();
+    assert_eq!(rh.get_int(0, "score"), Some(999));
+    assert_eq!(rh.get_int(5, "score"), None);
+    assert_eq!(rh.get_int(rows + 100, "score"), Some(1234));
+    assert_eq!(rh.get_str_with(1, "tag", str::len), Some(2));
+
+    let mut batch_vals = Vec::new();
+    let nodes = [
+        QueryNode::Get {
+            entity_id: 0,
+            attr: "score",
+        },
+        QueryNode::Get {
+            entity_id: 1,
+            attr: "score",
+        },
+        QueryNode::Get {
+            entity_id: rows + 100,
+            attr: "score",
+        },
+        QueryNode::Aggregate {
+            attr: "score",
+            op: AggregateOp::Count,
+        },
+        QueryNode::Aggregate {
+            attr: "score",
+            op: AggregateOp::Sum,
+        },
+        QueryNode::Aggregate {
+            attr: "score",
+            op: AggregateOp::Min,
+        },
+        QueryNode::Aggregate {
+            attr: "score",
+            op: AggregateOp::Max,
+        },
+        QueryNode::Aggregate {
+            attr: "score",
+            op: AggregateOp::Avg,
+        },
+    ];
+    rh.execute_batch(&nodes, |res| match res {
+        QueryResult::Int(v) => batch_vals.push(v as u64),
+        QueryResult::Count(c) => batch_vals.push(c as u64),
+        QueryResult::IntSum(s) => batch_vals.push(s),
+        QueryResult::IntMin(m) => batch_vals.push(m as u64),
+        QueryResult::IntMax(m) => batch_vals.push(m as u64),
+        QueryResult::IntAvg(a) => batch_vals.push(a.round() as u64),
+        _ => {}
+    });
+
+    // Scalar parity check against ColumnData pages.
+    let mut part = db.table().collector().domain().register().unwrap();
+    let guard = part.pin();
+    let snap = db.table().load_snapshot(&guard);
+    let col = snap.int_cols.get("score").unwrap().load(&guard);
+    let mut exp_cnt = 0usize;
+    let mut exp_sum = 0u64;
+    let mut exp_min = u32::MAX;
+    let mut exp_max = u32::MIN;
+    for i in 0..col.len() {
+        if let Some(&v) = col.get(i) {
+            exp_cnt += 1;
+            exp_sum += v as u64;
+            exp_min = exp_min.min(v);
+            exp_max = exp_max.max(v);
+        }
+    }
+    let exp_avg = (exp_sum as f64 / exp_cnt as f64).round() as u64;
+    assert_eq!(
+        batch_vals,
+        vec![
+            999,
+            20,
+            1234,
+            exp_cnt as u64,
+            exp_sum,
+            exp_min as u64,
+            exp_max as u64,
+            exp_avg
+        ]
+    );
 }

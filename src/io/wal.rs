@@ -28,6 +28,14 @@ pub trait WalProvider: Send + Sync {
     fn append(&self, cmd: &WriteCommand) -> Result<(), String> {
         self.append_batch(&[cmd])
     }
+
+    fn append_slice(&self, cmds: &[WriteCommand]) -> Result<(), String> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&WriteCommand> = cmds.iter().collect();
+        self.append_batch(&refs)
+    }
 }
 
 /// Volatile no-op WAL for pure in-memory partitions or read-only replicas.
@@ -36,6 +44,10 @@ pub struct NoopWal;
 
 impl WalProvider for NoopWal {
     fn append_batch(&self, _cmds: &[&WriteCommand]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn append_slice(&self, _cmds: &[WriteCommand]) -> Result<(), String> {
         Ok(())
     }
 
@@ -83,15 +95,32 @@ impl MemoryWal {
     }
 }
 
+fn encode_cmds_into<'a>(cmds: impl Iterator<Item = &'a WriteCommand>, len_hint: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(len_hint * 64);
+    let mut scratch = Vec::with_capacity(64);
+    for cmd in cmds {
+        scratch.clear();
+        cmd.encode_into(&mut scratch);
+        encode_frame(&scratch, &mut buf);
+    }
+    buf
+}
+
 impl WalProvider for MemoryWal {
     fn append_batch(&self, cmds: &[&WriteCommand]) -> Result<(), String> {
         if cmds.is_empty() {
             return Ok(());
         }
-        let mut buf = Vec::with_capacity(cmds.len() * 64);
-        for cmd in cmds {
-            encode_frame(&cmd.encode(), &mut buf);
+        let buf = encode_cmds_into(cmds.iter().copied(), cmds.len());
+        let _ = self.fs.append_all(&self.path, &buf)?;
+        Ok(())
+    }
+
+    fn append_slice(&self, cmds: &[WriteCommand]) -> Result<(), String> {
+        if cmds.is_empty() {
+            return Ok(());
         }
+        let buf = encode_cmds_into(cmds.iter(), cmds.len());
         let _ = self.fs.append_all(&self.path, &buf)?;
         Ok(())
     }
@@ -249,15 +278,8 @@ mod std_wal_impl {
         }
     }
 
-    impl WalProvider for StdWal {
-        fn append_batch(&self, cmds: &[&WriteCommand]) -> Result<(), String> {
-            if cmds.is_empty() {
-                return Ok(());
-            }
-            let mut buf = Vec::with_capacity(cmds.len() * 64);
-            for cmd in cmds {
-                encode_frame(&cmd.encode(), &mut buf);
-            }
+    impl StdWal {
+        fn append_encoded_buf(&self, buf: Vec<u8>) -> Result<(), String> {
             if let Some(ref tx) = self.async_tx {
                 tx.send(WalMsg::Batch(buf))
                     .map_err(|_| String::from("StdWal background channel closed"))
@@ -269,10 +291,10 @@ mod std_wal_impl {
                 guard
                     .write_all(&buf)
                     .map_err(|e| alloc::format!("StdWal write: {e}"))?;
-                guard
-                    .flush()
-                    .map_err(|e| alloc::format!("StdWal flush: {e}"))?;
                 if self.strict_sync {
+                    guard
+                        .flush()
+                        .map_err(|e| alloc::format!("StdWal flush: {e}"))?;
                     guard
                         .get_ref()
                         .sync_data()
@@ -280,6 +302,24 @@ mod std_wal_impl {
                 }
                 Ok(())
             }
+        }
+    }
+
+    impl WalProvider for StdWal {
+        fn append_batch(&self, cmds: &[&WriteCommand]) -> Result<(), String> {
+            if cmds.is_empty() {
+                return Ok(());
+            }
+            let buf = encode_cmds_into(cmds.iter().copied(), cmds.len());
+            self.append_encoded_buf(buf)
+        }
+
+        fn append_slice(&self, cmds: &[WriteCommand]) -> Result<(), String> {
+            if cmds.is_empty() {
+                return Ok(());
+            }
+            let buf = encode_cmds_into(cmds.iter(), cmds.len());
+            self.append_encoded_buf(buf)
         }
 
         fn sync(&self) -> Result<(), String> {

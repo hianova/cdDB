@@ -226,18 +226,17 @@ impl WriteCommand {
         })
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64);
+    pub fn encode_into(&self, buf: &mut Vec<u8>) {
         match self {
             Self::Insert(entity) => {
                 buf.push(CMD_INSERT);
-                entity.encode_into(&mut buf);
+                entity.encode_into(buf);
             }
             Self::BatchInsert(items) => {
                 buf.push(CMD_BATCH_INSERT);
                 buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
                 for e in items {
-                    e.encode_into(&mut buf);
+                    e.encode_into(buf);
                 }
             }
             Self::Delete { entity_id } => {
@@ -245,6 +244,11 @@ impl WriteCommand {
                 buf.extend_from_slice(&(*entity_id as u64).to_le_bytes());
             }
         }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64);
+        self.encode_into(&mut buf);
         buf
     }
 

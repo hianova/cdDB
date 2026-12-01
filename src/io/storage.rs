@@ -12,7 +12,21 @@ use crate::core::codec::{FRAME_HEADER_LEN, FRAME_MAGIC, crc32_ieee, encode_frame
 use crate::core::commands::{AHashMap, EntityData, WriteCommand, new_ahash_map};
 use crate::io::platform::FileSystem;
 
-/// Splits a batch of [`WriteCommand`]s into flat entity upserts and entity deletions for storage.
+/// Splits a batch of [`WriteCommand`]s into borrowed entity upserts and entity deletions for storage (zero deep clone).
+pub fn collect_storage_op_refs(cmds: &[WriteCommand]) -> (Vec<&EntityData>, Vec<usize>) {
+    let mut upserts = Vec::with_capacity(cmds.len());
+    let mut deletes = Vec::new();
+    for cmd in cmds {
+        match cmd {
+            WriteCommand::Insert(e) => upserts.push(e),
+            WriteCommand::BatchInsert(list) => upserts.extend(list.iter()),
+            WriteCommand::Delete { entity_id } => deletes.push(*entity_id),
+        }
+    }
+    (upserts, deletes)
+}
+
+/// Splits a batch of [`WriteCommand`]s into owned entity upserts and entity deletions for storage.
 pub fn collect_storage_ops(cmds: &[WriteCommand]) -> (Vec<EntityData>, Vec<usize>) {
     let mut upserts = Vec::new();
     let mut deletes = Vec::new();
@@ -29,17 +43,21 @@ pub fn collect_storage_ops(cmds: &[WriteCommand]) -> (Vec<EntityData>, Vec<usize
 const RECORD_ENTITY: u8 = 0;
 const RECORD_TOMBSTONE: u8 = 1;
 
-fn encode_entity_record(entity: &EntityData, out: &mut Vec<u8>) {
-    let mut payload = Vec::with_capacity(64);
-    payload.push(RECORD_ENTITY);
-    entity.encode_into(&mut payload);
-    encode_frame(&payload, out);
+fn encode_entity_record_with_scratch(
+    entity: &EntityData,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    scratch.clear();
+    scratch.push(RECORD_ENTITY);
+    entity.encode_into(scratch);
+    encode_frame(scratch, out);
 }
 
 fn encode_tombstone_record(entity_id: usize, out: &mut Vec<u8>) {
-    let mut payload = Vec::with_capacity(9);
-    payload.push(RECORD_TOMBSTONE);
-    payload.extend_from_slice(&(entity_id as u64).to_le_bytes());
+    let mut payload = [0u8; 9];
+    payload[0] = RECORD_TOMBSTONE;
+    payload[1..9].copy_from_slice(&(entity_id as u64).to_le_bytes());
     encode_frame(&payload, out);
 }
 
@@ -47,6 +65,71 @@ fn encode_tombstone_record(entity_id: usize, out: &mut Vec<u8>) {
 struct DiskEntry {
     offset: u64,
     frame_len: usize,
+}
+
+const DISK_SHARDS: usize = if cfg!(miri) { 16 } else { 256 };
+
+#[inline(always)]
+const fn disk_shard_idx(entity_id: usize) -> usize {
+    let mut x = entity_id as u64;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    (x as usize) & (DISK_SHARDS - 1)
+}
+
+#[derive(Clone)]
+struct ShardedDiskIndex {
+    shards: [Arc<AHashMap<usize, DiskEntry>>; DISK_SHARDS],
+    len: usize,
+}
+
+impl ShardedDiskIndex {
+    fn new() -> Self {
+        Self {
+            shards: core::array::from_fn(|_| Arc::new(new_ahash_map())),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, entity_id: &usize) -> Option<&DiskEntry> {
+        self.shards[disk_shard_idx(*entity_id)].get(entity_id)
+    }
+
+    #[inline]
+    fn insert(&mut self, entity_id: usize, entry: DiskEntry) {
+        let shard = &mut self.shards[disk_shard_idx(entity_id)];
+        if Arc::make_mut(shard).insert(entity_id, entry).is_none() {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, entity_id: &usize) {
+        let idx = disk_shard_idx(*entity_id);
+        if !self.shards[idx].contains_key(entity_id) {
+            return;
+        }
+        if Arc::make_mut(&mut self.shards[idx])
+            .remove(entity_id)
+            .is_some()
+        {
+            self.len -= 1;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&usize, &DiskEntry)> {
+        self.shards.iter().flat_map(|s| s.iter())
+    }
+
+    fn values(&self) -> impl Iterator<Item = &DiskEntry> {
+        self.shards.iter().flat_map(|s| s.values())
+    }
 }
 
 #[cfg(feature = "std")]
@@ -131,7 +214,7 @@ mod std_io_impl {
 use std_io_impl::StdStorageIo;
 
 struct WriteState {
-    index: AHashMap<usize, DiskEntry>,
+    index: ShardedDiskIndex,
     next_offset: u64,
     #[cfg(feature = "std")]
     io: Option<Arc<StdStorageIo>>,
@@ -143,7 +226,7 @@ pub struct Storage<const MAX_THREADS: usize = 64> {
     data_path: String,
     fs: Arc<dyn FileSystem>,
     collector: Arc<QsbrCollector<MAX_THREADS>>,
-    disk_index: RcuCell<AHashMap<usize, DiskEntry>, MAX_THREADS>,
+    disk_index: RcuCell<ShardedDiskIndex, MAX_THREADS>,
     #[cfg(feature = "std")]
     std_io: RcuCell<Option<Arc<StdStorageIo>>, MAX_THREADS>,
     write_state: SpinMutex<WriteState>,
@@ -155,7 +238,7 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
     pub fn open(dir_path: String, fs: Arc<dyn FileSystem>) -> Result<Self, String> {
         fs.create_dir_all(&dir_path)?;
         let data_path = format!("{}/entities.bin", dir_path.trim_end_matches('/'));
-        let mut initial_index = new_ahash_map();
+        let mut initial_index = ShardedDiskIndex::new();
         let mut valid_len = 0u64;
 
         if fs.exists(&data_path) {
@@ -307,12 +390,13 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
         Ok(out)
     }
 
-    /// Appends a batch of entity upserts and tombstone deletions atomically to `entities.bin`.
-    pub fn append_ops(&self, upserts: &[EntityData], deletes: &[usize]) -> Result<(), String> {
+    /// Appends a batch of borrowed entity upserts and tombstone deletions atomically to `entities.bin` (zero entity clone).
+    pub fn append_op_refs(&self, upserts: &[&EntityData], deletes: &[usize]) -> Result<(), String> {
         if upserts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
         let mut buf = Vec::with_capacity(upserts.len() * 64 + deletes.len() * 24);
+        let mut scratch = Vec::with_capacity(64);
         enum OpPlan {
             Upsert {
                 entity_id: usize,
@@ -327,7 +411,7 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
 
         for entity in upserts {
             let rel_offset = buf.len() as u64;
-            encode_entity_record(entity, &mut buf);
+            encode_entity_record_with_scratch(entity, &mut scratch, &mut buf);
             plans.push(OpPlan::Upsert {
                 entity_id: entity.entity_id,
                 rel_offset,
@@ -380,6 +464,12 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
         Ok(())
     }
 
+    /// Appends a batch of entity upserts and tombstone deletions atomically to `entities.bin`.
+    pub fn append_ops(&self, upserts: &[EntityData], deletes: &[usize]) -> Result<(), String> {
+        let refs: Vec<&EntityData> = upserts.iter().collect();
+        self.append_op_refs(&refs, deletes)
+    }
+
     /// Reads one entity by ID under a caller's active QSBR guard (lock-free `pread` on `std`).
     #[inline]
     pub fn read_entity_guarded(
@@ -407,7 +497,8 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
             .lock()
             .map_err(|_| String::from("Storage write_state lock poisoned"))?;
         let mut compacted_buf = Vec::new();
-        let mut next_index = new_ahash_map();
+        let mut scratch = Vec::with_capacity(64);
+        let mut next_index = ShardedDiskIndex::new();
 
         let entries: Vec<(usize, DiskEntry)> =
             state.index.iter().map(|(&k, &v)| (k, v)).collect();
@@ -430,7 +521,7 @@ impl<const MAX_THREADS: usize> Storage<MAX_THREADS> {
                 && let Some(entity) = Self::decode_frame_bytes(&frame)
             {
                 let offset = compacted_buf.len() as u64;
-                encode_entity_record(&entity, &mut compacted_buf);
+                encode_entity_record_with_scratch(&entity, &mut scratch, &mut compacted_buf);
                 next_index.insert(
                     eid,
                     DiskEntry {
@@ -497,8 +588,8 @@ pub fn recover_into_table<const M: usize>(
     }
     let wal_cmds = wal.replay()?;
     if !wal_cmds.is_empty() {
-        let (upserts, deletes) = collect_storage_ops(&wal_cmds);
-        storage.append_ops(&upserts, &deletes)?;
+        let (upserts, deletes) = collect_storage_op_refs(&wal_cmds);
+        storage.append_op_refs(&upserts, &deletes)?;
         storage.sync()?;
         wal.truncate()?;
         table.apply_batch(&wal_cmds).map_err(String::from)?;
