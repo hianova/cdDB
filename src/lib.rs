@@ -1,9 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! `cd_db` v3 — Hardware-affinity DOD columnar + WAL tiered storage engine.
+//! `cd_db` v4 — Hardware-affinity DOD columnar + WAL tiered storage engine.
 //!
 //! Built strictly with `#![forbid(unsafe_code)]`, delegating all QSBR reclamation,
-//! `RcuCell`, `BoundedQueue`, NEON SIMD scans, and multi-tier `DualCacheFF` caching
+//! `RcuCell`, `BoundedQueue`, NEON/AVX2 SIMD scans, and `DualCacheFF` v5 caching
 //! cleanly to `no_std_tool` and `dualcache-ff`.
 
 extern crate alloc;
@@ -17,7 +17,12 @@ pub mod engine;
 pub mod io;
 
 #[cfg(feature = "dualcache-ff")]
-pub use cache::{CacheConfig, ColdCache, ColdCacheHandle};
+pub use cache::{
+    CacheConfig, ColdCache, ColdCacheHandle, CompressedWarmStore, TtlEntityCache,
+    TtlEntityCacheHandle,
+};
+#[cfg(feature = "dualcache-ff")]
+pub use dualcache_ff::ColdTierStats;
 #[cfg(not(feature = "dualcache-ff"))]
 #[cfg(feature = "std")]
 pub use engine::dispatcher::CacheConfig;

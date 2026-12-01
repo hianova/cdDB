@@ -14,6 +14,8 @@ use std::time::Instant;
 
 #[cfg(feature = "dualcache-ff")]
 use crate::cache::{CacheConfig, ColdCache, ColdCacheHandle};
+#[cfg(feature = "dualcache-ff")]
+use crate::core::commands::EntityData;
 #[cfg(not(feature = "dualcache-ff"))]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CacheConfig {
@@ -22,7 +24,7 @@ pub struct CacheConfig {
 
 use crate::core::async_signal::{CompletionFuture, CompletionSignal};
 use crate::core::column::TableEngine;
-use crate::core::commands::{AHashMap, EntityData, PartitionCommand, WriteCommand, new_ahash_map};
+use crate::core::commands::{AHashMap, PartitionCommand, WriteCommand, new_ahash_map};
 use crate::core::dsl::{QueryParseError, parse_query};
 use crate::core::query::{QueryNode, QueryResult, QuerySession};
 use crate::io::platform::{FileSystem, MemoryFs, StdFs};

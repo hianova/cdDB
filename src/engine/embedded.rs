@@ -9,7 +9,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 #[cfg(feature = "dualcache-ff")]
-use crate::cache::{CacheConfig, ColdCache, ColdCacheHandle};
+use crate::cache::{
+    CacheConfig, ColdCache, ColdCacheHandle, CompressedWarmStore, TtlEntityCache,
+    TtlEntityCacheHandle,
+};
+#[cfg(feature = "dualcache-ff")]
+use dualcache_ff::ColdTierStats;
+#[cfg(feature = "dualcache-ff")]
+use no_std_tool::sync::SpinMutex;
 use crate::core::column::TableEngine;
 use crate::core::commands::{Attributes, ColumnValue, EntityData, WriteCommand, AHashMap};
 use crate::core::dsl::{QueryParseError, parse_query};
@@ -28,6 +35,10 @@ pub struct EmbeddedDb<const BLOOM_WORDS: usize = 1024, const MAX_THREADS: usize 
     wal: Arc<dyn WalProvider>,
     #[cfg(feature = "dualcache-ff")]
     cold_cache: Arc<ColdCache<MAX_THREADS>>,
+    #[cfg(feature = "dualcache-ff")]
+    ttl_cache: Arc<TtlEntityCache<MAX_THREADS>>,
+    #[cfg(feature = "dualcache-ff")]
+    warm_store: SpinMutex<CompressedWarmStore>,
     #[cfg(feature = "dualcache-ff")]
     partition_id: u32,
 }
@@ -90,6 +101,10 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
             #[cfg(feature = "dualcache-ff")]
             cold_cache: Arc::new(ColdCache::new(cache_config)),
             #[cfg(feature = "dualcache-ff")]
+            ttl_cache: Arc::new(TtlEntityCache::new(cache_config)),
+            #[cfg(feature = "dualcache-ff")]
+            warm_store: SpinMutex::new(CompressedWarmStore::new()),
+            #[cfg(feature = "dualcache-ff")]
             partition_id,
         })
     }
@@ -105,6 +120,11 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     #[cfg(feature = "dualcache-ff")]
     pub fn cold_cache(&self) -> &ColdCache<MAX_THREADS> {
         &self.cold_cache
+    }
+
+    #[cfg(feature = "dualcache-ff")]
+    pub fn ttl_cache(&self) -> &TtlEntityCache<MAX_THREADS> {
+        &self.ttl_cache
     }
 
     /// Writes a batch of commands durably through WAL -> Storage -> RAM columns.
@@ -220,6 +240,81 @@ impl<const BLOOM_WORDS: usize, const MAX_THREADS: usize>
     /// Evicts `entity_id` from in-memory RAM columns so it remains persisted on disk (`entities.bin`).
     pub fn evict_cold(&self, entity_id: usize) -> Result<bool, String> {
         self.table.evict_from_memory(entity_id).map_err(String::from)
+    }
+
+    /// Persists an entity durably through WAL + Storage + RAM and caches it with an explicit TTL deadline.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn insert_entity_with_ttl(
+        &self,
+        entity: EntityData,
+        ttl_ticks: u64,
+        now_tick: u64,
+        handle: &TtlEntityCacheHandle<MAX_THREADS>,
+    ) -> Result<bool, String> {
+        let arc_entity = Arc::new(entity.clone());
+        self.insert_entity(entity)?;
+        Ok(self
+            .ttl_cache
+            .insert_ttl(self.partition_id, arc_entity, ttl_ticks, now_tick, handle))
+    }
+
+    /// Zero-atomic TTL-aware lookup returning `None` immediately once `deadline_tick <= now_tick`.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn get_entity_ttl(
+        &self,
+        entity_id: usize,
+        now_tick: u64,
+        handle: &TtlEntityCacheHandle<MAX_THREADS>,
+    ) -> Option<Arc<EntityData>> {
+        self.ttl_cache
+            .get_live(self.partition_id, entity_id, now_tick, handle)
+    }
+
+    /// Advances the hierarchical timer wheel to `now_tick` and batch-evicts expired cached entities.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn sweep_expired_entities(
+        &self,
+        now_tick: u64,
+        handle: &TtlEntityCacheHandle<MAX_THREADS>,
+    ) -> usize {
+        self.ttl_cache.sweep_expired(now_tick, handle)
+    }
+
+    #[cfg(feature = "dualcache-ff")]
+    fn lock_warm_store(&self) -> no_std_tool::sync::SpinMutexGuard<'_, CompressedWarmStore> {
+        loop {
+            if let Ok(g) = self.warm_store.lock() {
+                return g;
+            }
+            #[cfg(feature = "std")]
+            std::thread::yield_now();
+        }
+    }
+
+    /// Compresses all live values of an integer column into the warm bit-packed tier (`BitPackedU64Page`).
+    #[cfg(feature = "dualcache-ff")]
+    pub fn compress_u32_column_to_warm(&self, attr: &str) -> Option<(usize, usize)> {
+        let mut part = self.table.collector().domain().register()?;
+        let guard = part.pin();
+        let snap = self.table.load_snapshot(&guard);
+        let col_arr = snap.int_cols.get(attr)?;
+        let vals = col_arr.load(&guard).collect_valid();
+        let mut store = self.lock_warm_store();
+        Some(store.store_u32_column(String::from(attr), &vals))
+    }
+
+    /// Reads one `u32` element from the compressed warm column store in O(1) without decoding the page.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn get_warm_u32_at(&self, attr: &str, idx: usize) -> Option<u32> {
+        let store = self.lock_warm_store();
+        store.get_u32_at(attr, idx)
+    }
+
+    /// Returns compression and accounting metrics for the warm compressed column store.
+    #[cfg(feature = "dualcache-ff")]
+    pub fn warm_store_stats(&self) -> ColdTierStats {
+        let store = self.lock_warm_store();
+        store.stats()
     }
 
     /// Flushes WAL, compacts `entities.bin`, and truncates the consumed WAL log.

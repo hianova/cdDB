@@ -1,37 +1,44 @@
-# cdDB v3
+# cdDB v4
 
-**Hardware-affinity DOD columnar + WAL tiered storage engine built strictly with `#![forbid(unsafe_code)]` atop [`no_std_tool`](../no_std_tool) and [`DualCache-FF`](../DualCache-FF) v3.**
+**Hardware-affinity DOD columnar + WAL tiered storage engine built strictly with `#![forbid(unsafe_code)]` atop [`no_std_tool`](../no_std_tool) (ARM64 NEON + x86_64 AVX2) and [`DualCache-FF`](../DualCache-FF) v5.0.0.**
 
 `cdDB` unifies three deployment modes behind a single zero-unsafe Rust core:
 
 1. **Bare-metal `#![no_std]` + `alloc` (`wasm32` / embedded kernels)**:
-   - Paged contiguous [`ColumnData`] (`4,096` rows/page = `16 KB` L1/L2 friendly, O(page) CoW + 64-bit validity bitmaps), [`DictColumn`] dictionary-compressed string columns, wait-free [`TableEngine`] (`RcuCell` + `QsbrCollector`), single-pin [`QuerySession`] batch execution over generalized `CmpOp` (`>`, `>=`, `<`, `<=`, `==`) ARM64 NEON predicates, CRC32-verified `CDCS` [`ColumnarSnapshotWriter`]/[`ColumnarSnapshotReader`] selective byte-range projection, IEEE 802.3 CRC32 WAL frames, and [`MemoryFs`].
+   - Paged contiguous [`ColumnData`] (`4,096` rows/page = `16 KB` L1/L2 friendly, O(page) CoW + 64-bit validity bitmaps), [`DictColumn`] dictionary-compressed string columns, wait-free [`TableEngine`] (`RcuCell` + `QsbrCollector`), single-pin [`QuerySession`] batch execution over generalized `CmpOp` (`>`, `>=`, `<`, `<=`, `==`) ARM64 NEON & x86_64 AVX2 SIMD predicates (`no_std_tool::active_simd_backend()`), CRC32-verified `CDCS` [`ColumnarSnapshotWriter`]/[`ColumnarSnapshotReader`] selective byte-range projection, IEEE 802.3 CRC32 WAL frames, and [`MemoryFs`].
    - Minimalist zero-dep Schema & Query syntax: declarative [`cddb_table!`] macro, zero-allocation [`cddb_query!`] batch macro, and zero-copy [`parse_query`] text DSL.
 2. **SQLite-style Embedded File Engine (`EmbeddedDb`)**:
-   - Synchronous durable `open(path, wal_mode)` with CRC32-verified `wal.log` + `entities.bin` crash recovery (including WAL storage backfill for consistent `evict_cold`), persistent `BufWriter` + lock-free Unix `pread` cold reads, atomic rename compaction, and zero-copy `Arc<EntityData>` `DualCacheFF` v3 cold-to-hot tiering (`daemon_mode = false` default).
+   - Synchronous durable `open(path, wal_mode)` with CRC32-verified `wal.log` + `entities.bin` crash recovery (including WAL storage backfill for consistent `evict_cold`), persistent `BufWriter` + lock-free Unix `pread` cold reads, atomic rename compaction, and zero-copy `Arc<EntityData>` `DualCacheFF` v5 tiering (`daemon_mode = false` default):
+     - **TTL Hot Entity Tier ([`TtlEntityCache`])**: `insert_entity_with_ttl`, `get_entity_ttl`, `sweep_expired_entities` backed by a 2-level hierarchical timer wheel (`0` idle wakeups/sec, `next_deadline_tick() == None` when empty).
+     - **Compressed Warm Column Tier ([`CompressedWarmStore`])**: `compress_u32_column_to_warm` (`BitPackedU64Page` Frame-of-Reference with O(1) random lookup `get_warm_u32_at`), bit-exact `LosslessFloatPage` (`store_f64_column` / `decode_f64_column` preserving `-0.0`, subnormals, `±Inf`, and exact `NaN` payloads), and `warm_store_stats()`.
 3. **Postgres-style Multi-Partition Engine (`CdDBDispatcher`)**:
-   - Named partitions backed by dedicated event-driven writer threads (`thread::park`/`unpark`) over lock-free `BoundedQueue` channels with group-commit batching, wait-free concurrent batch reads under a single QSBR pin, zero-dependency runtime-agnostic `core::future::Future` write/flush/compact APIs (`commit_async`, `flush_async`, `compact_async`), shared `DualCacheFF` v3 hot cache, and strict RAII `.join()` shutdown.
+   - Named partitions backed by dedicated event-driven writer threads (`thread::park`/`unpark`) over lock-free `BoundedQueue` channels with group-commit batching, wait-free concurrent batch reads under a single QSBR pin, zero-dependency runtime-agnostic `core::future::Future` write/flush/compact APIs (`commit_async`, `flush_async`, `compact_async`), shared `DualCacheFF` hot cache, and strict RAII `.join()` shutdown.
 
 ## Safety & Verification Boundary
 
 - **`#![no_std]` & `#![forbid(unsafe_code)]`** across the entire `cd_db` crate, tests, and examples.
 - Zero `tokio`, `futures`, or runtime crate bloat: async completion uses [`CompletionSignal`] + [`CompletionFuture`] (`core::future::Future` + `core::task::Waker`), working identically on `tokio`, `smol`, `embassy`, `wasm32`, or custom wakers. Reads stay strictly synchronous & wait-free so `QsbrGuard` is never held across `.await`.
-- All unsafe concurrency (`RcuCell`, `QsbrCollector`, `BoundedQueue`), ARM64 NEON predicates (`count_cmp_u32`, `sum_cmp_u32`, `filter_cmp_u32` across `>`, `>=`, `<`, `<=`, `==`), and cache-line padding (`128B` on Apple Silicon / `64B` on x86_64) live exclusively inside `no_std_tool`.
-- Miri-verified (`cargo +nightly miri test --all-features --test core_and_concurrency`): **10/10 tests pass** (0 UB, 0 leaks, 0 data races).
+- All unsafe concurrency (`RcuCell`, `QsbrCollector`, `BoundedQueue`), multi-arch SIMD predicates (ARM64 NEON + x86_64 AVX2 `count_cmp_u32`, `sum_cmp_u32`, `filter_cmp_u32` across `>`, `>=`, `<`, `<=`, `==`), and cache-line padding (`128B` on Apple Silicon / `64B` on x86_64) live exclusively inside `no_std_tool`.
+- Verified across `--all-features` (**18/18** tests pass across `core_and_concurrency`, `durability_and_recovery`, `v4_tiering_and_ttl`), `--no-default-features --features std` (**13/13** pass), `no_std + alloc + dualcache-ff`, `clippy -D warnings`, `x86_64-apple-darwin`, and `wasm32-unknown-unknown`.
+- **Miri & Static Audits**:
+  - `cargo +nightly miri test --all-features --test core_and_concurrency --test v4_tiering_and_ttl`: **`14/14` passed** (0 UB, 0 leaks, 0 data races).
+  - `Auditor v2.0.0` (`auditor scan --bugs --strict`): **`PROVED=2 VIOLATION=0`**.
 
 ## Apple Silicon M1 Benchmark (`examples/cddb_bench.rs`, `--release`)
 
-| Benchmark | Baseline | `cdDB` v3 (`#![forbid(unsafe_code)]`) | Notes |
+| Benchmark | Baseline | `cdDB` v4 (`#![forbid(unsafe_code)]`) | Notes |
 |---|---:|---:|---|
-| **DOD Paged NEON Scan (4M `u32`, 2 passes)** | Scalar `4.866 ms` | **NEON `1.827 ms` (`17.51 GB/s`)** | **2.66x** speedup (`filter_gt`: `8.655 ms`) |
-| **1M-Row Paged CoW Update (`245` pages)** | Full-column clone | **`1.29 us/update`** | **`244/245` pages shared via `Arc` CoW** |
-| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `64.73 M QPS` | **`57.75 M QPS`** | 0.89x |
-| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `13.93 M QPS` | **`222.27 M QPS`** | **15.95x** faster (scales linearly) |
-| **Embedded WAL Throughput** | `Sync` `265 ops/s` | **`AsyncGroupCommit` `43,355 ops/s`** | **163.8x** (`BufWriter` + persistent handle) |
-| **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `792.0 ns/op` | **Promoted `DualCacheFF` `12.8 ns/op`** | **62.1x** (`pread` `17.4x` vs open-per-read) |
-| **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `44.02 M` / `1.76M` | **Unified (`4` threads) `42.26 M` / `1.69M`** | **P50 `322 us`**, **`0` idle wakeups/sec** |
-| **Zero-Dep Async Future (`commit_async`)** | — | **`65,797 commits/s`** | **P50 `14 us`**, **P99 `25 us` (`0` `tokio` deps)** |
-| **1.5M-Row `CDCS` Snapshot + NEON (`<=`, `==`)** | — | **save `112.6 ms` / load `103.1 ms`** | **NEON `<=` `0.105 ms` (`57.04 GB/s`)**, **Dict `==` `0.083 ms`** |
+| **DOD Paged NEON Scan (4M `u32`, 2 passes)** | Scalar `4.920 ms` | **NEON `1.804 ms` (`17.74 GB/s`)** | **2.73x** speedup (`filter_gt`: `8.818 ms`) |
+| **1M-Row Paged CoW Update (`245` pages)** | Full-column clone | **`1.22 us/update`** | **`244/245` pages shared via `Arc` CoW** |
+| **Wait-Free Batch Query (1T, 64/pin)** | `RwLock<HashMap>` `71.90 M QPS` | **`60.07 M QPS`** | 0.84x |
+| **Wait-Free Batch Query (4T, 64/pin)** | `RwLock<HashMap>` `14.11 M QPS` | **`222.41 M QPS`** | **15.76x** faster (scales linearly) |
+| **Embedded WAL Throughput** | `Sync` `285 ops/s` | **`AsyncGroupCommit` `39,529 ops/s`** | **138.5x** (`BufWriter` + persistent handle) |
+| **Cold Disk (`pread`) vs `DualCacheFF` `Arc`** | `entities.bin` `844.8 ns/op` | **Promoted `DualCacheFF` `12.7 ns/op`** | **66.4x** faster |
+| **4-Partition Cluster (`AsyncGroupCommit`)** | Dual-Daemon (`5` threads) `48.87 M` / `1.95M` | **Unified (`4` threads) `41.77 M` / `1.67M`** | **P50 `463 us`**, **`0` idle wakeups/sec** |
+| **Zero-Dep Async Future (`commit_async`)** | — | **`56,541 commits/s`** | **P50 `16 us`**, **P99 `47 us` (`0` `tokio` deps)** |
+| **1.5M-Row `CDCS` Snapshot + NEON (`<=`, `==`)** | — | **save `114.3 ms` / load `104.7 ms`** | **NEON `<=` `0.092 ms` (`65.48 GB/s`)**, **Dict `==` `0.081 ms`** |
+| **v4 TTL Cache (`TtlEntityCache`, 4T + Sweep)** | — | **4T `get_live` `67.75 M ops/s`** | **`sweep(2048)` `99.5 us` (`next_deadline = None` idle)** |
+| **v4 Compressed Warm Tier (`CompressedWarmStore`)** | Raw `u32` / IEEE `f64` | **`BitPackedU64Page` `4.57x` over `u32`** | **O(1) `get_warm_u32_at` `28.0 ns`**, **`LosslessF64` `3.75x` (`2.48 ms` decode)** |
 
 ## Quick Start
 
@@ -98,9 +105,13 @@ let cut_hits = ts_col.count_cmp(CmpOp::Le, 20260501);
 
 ```sh
 cargo check --no-default-features
+cargo check --target x86_64-apple-darwin --all-features
 cargo check --target wasm32-unknown-unknown --no-default-features
+cargo check --target wasm32-unknown-unknown --no-default-features --features dualcache-ff
+cargo test --test v4_tiering_and_ttl --no-default-features --features dualcache-ff
+cargo test --no-default-features --features std
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
-cargo +nightly miri test --all-features --test core_and_concurrency
+cargo +nightly miri test --all-features --test core_and_concurrency --test v4_tiering_and_ttl
 cargo run --release --example cddb_bench --all-features
 ```

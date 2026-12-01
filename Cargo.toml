@@ -1,9 +1,9 @@
 [package]
 name = "cd_db"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2024"
 license = "MIT"
-description = "Hardware-affinity DOD columnar + WAL tiered storage engine with #![forbid(unsafe_code)] atop no_std_tool and DualCache-FF"
+description = "Hardware-affinity DOD columnar + WAL tiered storage engine with #![forbid(unsafe_code)] atop no_std_tool (NEON + AVX2) and DualCache-FF v5"
 keywords = ["database", "columnar", "wal", "qsbr", "no_std"]
 categories = ["database-implementations", "data-structures", "no-std"]
 
@@ -24,7 +24,7 @@ hashbrown = { version = "0.14", default-features = false, features = ["ahash", "
 
 [[example]]
 name = "cddb_bench"
-required-features = ["std"]
+required-features = ["std", "dualcache-ff"]
 
 [lints.rust]
 warnings = "deny"

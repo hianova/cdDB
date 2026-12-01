@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "dualcache-ff")]
+use cd_db::{ColumnValue, new_ahash_map};
 use cd_db::{
     AggregateOp, Attributes, CacheConfig, CdDBDispatcher, CmpOp, ColumnData, ColumnKind,
-    ColumnValue, ColumnarSnapshotReader, ColumnarSnapshotWriter, DictColumn, EmbeddedDb,
-    EntityData, FileSystem, MemoryFs, MemoryWal, QueryNode, QueryParseError, QueryResult,
-    QuerySession, Storage, TableEngine, WalProvider, WriteCommand, cddb_query, cddb_table,
-    crc32_ieee, decode_frames, encode_frame, entity_with_int, new_ahash_map, parse_query,
+    ColumnarSnapshotReader, ColumnarSnapshotWriter, DictColumn, EmbeddedDb, EntityData,
+    FileSystem, MemoryFs, MemoryWal, QueryNode, QueryParseError, QueryResult, QuerySession,
+    Storage, TableEngine, WalProvider, WriteCommand, cddb_query, cddb_table, crc32_ieee,
+    decode_frames, encode_frame, entity_with_int, parse_query,
 };
 use no_std_tool::simd::{count_gt_u32_scalar, filter_gt_u32_scalar, sum_gt_u32_scalar};
 use std::sync::{Arc, Barrier};

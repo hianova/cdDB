@@ -5,6 +5,8 @@ use cd_db::{
     ColumnarSnapshotWriter, DictColumn, EmbeddedDb, QueryNode, QuerySession, StdFs, WalMode,
     WriteCommand, entity_with_int,
 };
+#[cfg(feature = "dualcache-ff")]
+use cd_db::{CompressedWarmStore, TtlEntityCache};
 use core::time::Duration;
 use no_std_tool::simd::{count_gt_u32_scalar, filter_gt_u32_scalar, sum_gt_u32_scalar};
 use std::collections::HashMap;
@@ -509,8 +511,89 @@ fn bench_time_scale_columnar_projection() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[cfg(feature = "dualcache-ff")]
+fn bench_v4_ttl_and_compressed_warm() {
+    let cache = Arc::new(TtlEntityCache::<16>::new(CacheConfig {
+        daemon_mode: false,
+    }));
+    let main_h = cache.register_thread();
+    for id in 0..512usize {
+        let _ = cache.insert_ttl(0, Arc::new(entity_with_int(id, "tier", id as u32)), 10_000, 100, &main_h);
+    }
+
+    const THREADS: usize = 4;
+    const READS_PER_THREAD: usize = 250_000;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut joins = Vec::with_capacity(THREADS);
+    let t_ttl = Instant::now();
+    for tid in 0..THREADS {
+        let c = Arc::clone(&cache);
+        let b = Arc::clone(&barrier);
+        joins.push(thread::spawn(move || {
+            let h = c.register_thread();
+            b.wait();
+            let mut hits = 0usize;
+            for step in 0..READS_PER_THREAD {
+                let key = (tid * 31 + step) & 511;
+                if c.get_live(0, key, 200, &h).is_some() {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        }));
+    }
+    let total_hits: usize = joins.into_iter().map(|j| j.join().unwrap()).sum();
+    let ttl_elapsed = t_ttl.elapsed().as_secs_f64();
+    let ttl_mops = (THREADS * READS_PER_THREAD) as f64 / ttl_elapsed / 1e6;
+
+    let sweep_cache = TtlEntityCache::<8>::new(CacheConfig {
+        daemon_mode: false,
+    });
+    let sh = sweep_cache.register_thread();
+    for id in 0..2048usize {
+        let _ = sweep_cache.insert_ttl(0, Arc::new(entity_with_int(id, "tmp", id as u32)), 50, 1000, &sh);
+    }
+    let t_sweep = Instant::now();
+    let swept = sweep_cache.sweep_expired(1100, &sh);
+    let sweep_us = t_sweep.elapsed().as_secs_f64() * 1e6;
+
+    let mut store = CompressedWarmStore::new();
+    const WARM_N: usize = 1_000_000;
+    let u32_vals: Vec<u32> = (0..WARM_N).map(|i| 10_000 + ((i as u32) & 127)).collect();
+    let t_pack = Instant::now();
+    let (raw_u32, comp_u32) = store.store_u32_column(String::from("warm_score"), &u32_vals);
+    let pack_ms = t_pack.elapsed().as_secs_f64() * 1e3;
+    let u32_ratio = raw_u32 as f64 / comp_u32 as f64;
+
+    const O1_READS: usize = 1_000_000;
+    let t_o1 = Instant::now();
+    let mut acc = 0u64;
+    for i in 0..O1_READS {
+        let idx = (i.wrapping_mul(1_000_003)) % WARM_N;
+        if let Some(v) = store.get_u32_at("warm_score", idx) {
+            acc = acc.wrapping_add(v as u64);
+        }
+    }
+    black_box(acc);
+    let o1_ns = t_o1.elapsed().as_secs_f64() * 1e9 / O1_READS as f64;
+
+    const F64_N: usize = 262_144;
+    let f64_vals: Vec<f64> = (0..F64_N).map(|i| 1000.0 + (i as f64) * 0.125).collect();
+    let (raw_f64, comp_f64) = store.store_f64_column(String::from("warm_telemetry"), &f64_vals);
+    let f64_ratio = raw_f64 as f64 / comp_f64 as f64;
+    let t_dec = Instant::now();
+    let dec_f64 = store.decode_f64_column("warm_telemetry").unwrap();
+    black_box(&dec_f64);
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "[Bench 9] v4 TTL Cache & Compressed Warm Tier: 4T TTL get_live={ttl_mops:.2} M ops/s ({total_hits} hits) | sweep({swept})={sweep_us:.1} us (idle next_deadline={:?}) | BitPacked u32 1M pack={pack_ms:.2} ms ({u32_ratio:.2}x over u32, O(1) get={o1_ns:.1} ns) | LosslessF64 262k={f64_ratio:.2}x (decode={dec_ms:.2} ms)",
+        sweep_cache.next_deadline_tick()
+    );
+}
+
 fn main() {
-    println!("=== cdDB v3 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
+    println!("=== cdDB v4 Apple Silicon Benchmark (#![forbid(unsafe_code)]) ===\n");
     bench_neon_columnar();
     bench_rcu_batch_queries();
     bench_cold_vs_dualcache_and_wal();
@@ -518,4 +601,6 @@ fn main() {
     bench_paged_1m_cow();
     bench_zero_dep_async_futures();
     bench_time_scale_columnar_projection();
+    #[cfg(feature = "dualcache-ff")]
+    bench_v4_ttl_and_compressed_warm();
 }
