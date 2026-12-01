@@ -1,4 +1,5 @@
 /target
+/research/build
 *.DS_Store
 *.profraw
 *.profdata
