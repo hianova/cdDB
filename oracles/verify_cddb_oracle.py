@@ -32,6 +32,15 @@ CDCS_MAGIC = b"CDCS"
 CDCS_HEADER_LEN = 20
 
 
+def _target_roots() -> list[Path]:
+    roots: list[Path] = []
+    if env_dir := os.environ.get("CARGO_TARGET_DIR"):
+        roots.append(Path(env_dir))
+    roots.append(REPO_ROOT.parent / ".cargo-target")
+    roots.append(REPO_ROOT / "target")
+    return roots
+
+
 def find_cli_bin() -> Path:
     env_bin = os.environ.get("CDDB_CLI_BIN")
     if env_bin:
@@ -39,18 +48,20 @@ def find_cli_bin() -> Path:
         if p.is_file():
             return p
     for profile in ("release", "debug"):
-        cand = REPO_ROOT / "target" / profile / "cddb_cli"
-        if cand.is_file():
-            return cand
+        for root in _target_roots():
+            cand = root / profile / "cddb_cli"
+            if cand.is_file():
+                return cand
     subprocess.run(
         ["cargo", "build", "--release", "--bin", "cddb_cli"],
         cwd=REPO_ROOT,
         check=True,
     )
-    cand = REPO_ROOT / "target" / "release" / "cddb_cli"
-    if not cand.is_file():
-        raise RuntimeError(f"cddb_cli binary not found at {cand}")
-    return cand
+    for root in _target_roots():
+        cand = root / "release" / "cddb_cli"
+        if cand.is_file():
+            return cand
+    raise RuntimeError("cddb_cli binary not found in .cargo-target or target/release")
 
 
 def run_cli(cli: Path, args: list[str], expect_ok: bool = True) -> subprocess.CompletedProcess[str]:
