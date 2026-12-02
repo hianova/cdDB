@@ -1,5 +1,8 @@
 /target
+/build
 /research/build
+__pycache__/
+*.pyc
 *.DS_Store
 *.profraw
 *.profdata

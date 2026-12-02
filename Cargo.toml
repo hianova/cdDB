@@ -22,6 +22,11 @@ dualcache-ff = { path = "../DualCache-FF", default-features = false, features = 
 ahash = { version = "0.8", default-features = false }
 hashbrown = { version = "0.14", default-features = false, features = ["ahash", "inline-more"] }
 
+[[bin]]
+name = "cddb_cli"
+path = "src/bin/cddb_cli.rs"
+required-features = ["std"]
+
 [[example]]
 name = "cddb_bench"
 required-features = ["std", "dualcache-ff"]
