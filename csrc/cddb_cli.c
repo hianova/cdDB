@@ -235,7 +235,7 @@ static int cmd_snapshot_verify(int argc, char **argv) {
     cddb_agg_out_t amx = cddb_col_aggregate(&col, CDDB_AGG_MAX);
     cddb_agg_out_t aav = cddb_col_aggregate(&col, CDDB_AGG_AVG);
     printf("ok live=%zu cols=%zu count=%zu sum=%" PRIu64 " min=%u max=%u avg=%.6f\n",
-           live, nmeta, ac.count, as.present ? as.sum : 0ULL,
+           live, nmeta, ac.count, as.present ? as.sum : (uint64_t)0,
            amn.present ? amn.min_val : 0u, amx.present ? amx.max_val : 0u,
            aav.present ? aav.avg : 0.0);
     cddb_col_destroy(&col);
@@ -312,7 +312,7 @@ static int cmd_column_query(int argc, char **argv) {
     }
 
     printf("valid=%zu sum=%" PRIu64 " min=%u max=%u count_gt=%zu sum_gt=%" PRIu64 " alpha=%zu dsl_nodes=%zu warm_ok=%s\n",
-           ac.count, as.present ? as.sum : 0ULL,
+           ac.count, as.present ? as.sum : (uint64_t)0,
            amn.present ? amn.min_val : 0u, amx.present ? amx.max_val : 0u,
            count_gt, sum_gt, count_alpha, pq.len, warm_ok ? "true" : "false");
 
