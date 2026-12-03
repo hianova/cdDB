@@ -163,7 +163,9 @@ bool cddb_col_set_raw(cddb_col_t *col, size_t idx, uint32_t u32, const void *ptr
 #define cddb_col_set_u32(c, i, v) cddb_col_set_raw((c), (i), (v), NULL, 0u)
 #define cddb_col_set_str(c, i, s) cddb_col_set_raw((c), (i), 0u, (s), strlen(s))
 #define cddb_col_set_blob(c, i, p, l) cddb_col_set_raw((c), (i), 0u, (p), (l))
-#define cddb_col_push_u32(c, v) ((c) && cddb_col_set_u32((c), (c)->len, (v)))
+static inline bool cddb_col_push_u32(cddb_col_t *c, uint32_t v) {
+    return c && cddb_col_set_u32(c, c->len, v);
+}
 bool cddb_col_clear_slot(cddb_col_t *col, size_t idx);
 const void *cddb_col_get_raw(const cddb_col_t *col, size_t idx);
 static inline const uint32_t *cddb_col_get_u32(const cddb_col_t *c, size_t i) {
@@ -195,8 +197,12 @@ typedef struct { cddb_string_dict_t dict; cddb_col_t codes; } cddb_dict_col_t;
 void cddb_dict_col_init(cddb_dict_col_t *dc, size_t rows_hint, size_t dict_hint);
 void cddb_dict_col_destroy(cddb_dict_col_t *dc);
 bool cddb_dict_col_set(cddb_dict_col_t *dc, size_t row, const char *val);
-#define cddb_dict_col_push(dc, v) ((dc) && cddb_dict_col_set((dc), (dc)->codes.len, (v)))
-#define cddb_dict_col_clear_slot(dc, r) ((dc) && cddb_col_clear_slot(&(dc)->codes, (r)))
+static inline bool cddb_dict_col_push(cddb_dict_col_t *dc, const char *v) {
+    return dc && cddb_dict_col_set(dc, dc->codes.len, v);
+}
+static inline bool cddb_dict_col_clear_slot(cddb_dict_col_t *dc, size_t r) {
+    return dc && cddb_col_clear_slot(&dc->codes, r);
+}
 const char *cddb_dict_col_get(const cddb_dict_col_t *dc, size_t row);
 size_t cddb_dict_col_count_eq(const cddb_dict_col_t *dc, const char *val);
 size_t cddb_dict_col_filter_eq(const cddb_dict_col_t *dc, const char *val, uint32_t **out, size_t *cap);

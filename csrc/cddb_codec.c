@@ -205,14 +205,18 @@ bool cddb_entity_clone(cddb_entity_t *dst, const cddb_entity_t *src) {
 
 bool cddb_entity_set_int(cddb_entity_t *e, const char *k, uint32_t v) {
     bool nw = false; cddb_kv_pair_t *s = (e && k) ? attr_upsert(&e->fam[1], k, &nw) : NULL;
-    if (!s) return false; s->u32_val = v; return true;
+    if (!s) return false;
+    s->u32_val = v;
+    return true;
 }
 bool cddb_entity_set_str(cddb_entity_t *e, const char *k, const char *v) {
     if (!e || !k || !v) return false;
     char *dup = cddb_strdup_n(v, strlen(v)); bool nw = false;
     cddb_kv_pair_t *s = dup ? attr_upsert(&e->fam[0], k, &nw) : NULL;
     if (!s) { free(dup); return false; }
-    if (!nw) free(s->str_val); s->str_val = dup; return true;
+    if (!nw) free(s->str_val);
+    s->str_val = dup;
+    return true;
 }
 bool cddb_entity_set_blob(cddb_entity_t *e, const char *k, const uint8_t *v, size_t len) {
     if (!e || !k || (!v && len)) return false;
@@ -221,7 +225,10 @@ bool cddb_entity_set_blob(cddb_entity_t *e, const char *k, const uint8_t *v, siz
     if (len) memcpy(dup, v, len);
     bool nw = false; cddb_kv_pair_t *s = attr_upsert(&e->fam[2], k, &nw);
     if (!s) { free(dup); return false; }
-    if (!nw) free(s->blob_val); s->blob_val = dup; s->blob_len = len; return true;
+    if (!nw) free(s->blob_val);
+    s->blob_val = dup;
+    s->blob_len = len;
+    return true;
 }
 
 const uint32_t *cddb_entity_get_int(const cddb_entity_t *e, const char *k) {
@@ -270,12 +277,17 @@ bool cddb_entity_decode_from(const uint8_t *buf, size_t len, size_t *pos, cddb_e
             else if (f == 0) {
                 if (!cddb_read_bytes(buf, len, pos, &vp, &vl)) goto fail;
                 char *s = cddb_strdup_n((const char *)vp, vl);
-                if (!s) goto fail; if (!nw) free(slot->str_val); slot->str_val = s;
+                if (!s) goto fail;
+                if (!nw) free(slot->str_val);
+                slot->str_val = s;
             } else {
                 if (!cddb_read_bytes(buf, len, pos, &vp, &vl)) goto fail;
                 uint8_t *b = vl ? (uint8_t *)malloc(vl) : NULL;
-                if (vl && !b) goto fail; if (vl) memcpy(b, vp, vl);
-                if (!nw) free(slot->blob_val); slot->blob_val = b; slot->blob_len = vl;
+                if (vl && !b) goto fail;
+                if (vl) memcpy(b, vp, vl);
+                if (!nw) free(slot->blob_val);
+                slot->blob_val = b;
+                slot->blob_len = vl;
             }
         }
     }
