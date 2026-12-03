@@ -7,7 +7,7 @@ on:
     branches: [main, master]
 
 jobs:
-  check-and-test:
+  build-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,50 +15,18 @@ jobs:
           path: cdDB
       - uses: actions/checkout@v4
         with:
-          repository: hianova/no_std_tool
-          ref: master
-          path: no_std_tool
-      - uses: actions/checkout@v4
-        with:
           repository: hianova/DualCache-FF
           ref: main
           path: DualCache-FF
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: clippy
-      - name: Check bare-metal no_std
+      - name: Build DualCache-FF static library
+        working-directory: DualCache-FF
+        run: make build
+      - name: Build pure-C17 cdDB library, CLI, and tests
         working-directory: cdDB
-        run: cargo check --no-default-features
-      - name: Check wasm32 bare-metal no_std
+        run: make build
+      - name: Run C17 test suite and selftest
         working-directory: cdDB
-        run: cargo check --target wasm32-unknown-unknown --no-default-features
-      - name: Run full test suite
+        run: make test
+      - name: Run independent Python oracle
         working-directory: cdDB
-        run: cargo test --all-features
-      - name: Clippy deny warnings
-        working-directory: cdDB
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-  miri:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: cdDB
-      - uses: actions/checkout@v4
-        with:
-          repository: hianova/no_std_tool
-          ref: master
-          path: no_std_tool
-      - uses: actions/checkout@v4
-        with:
-          repository: hianova/DualCache-FF
-          ref: main
-          path: DualCache-FF
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-      - name: Miri UB and data-race verification
-        working-directory: cdDB
-        run: cargo miri test --all-features --test core_and_concurrency --test v4_tiering_and_ttl
+        run: make oracle
