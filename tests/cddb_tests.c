@@ -662,17 +662,16 @@ static void v5_read_handle_aggregates_and_sharded_cow_directory(void) {
     cddb_fs_destroy(fs);
 }
 
-static void make_tmp_dir(char *buf, size_t cap, const char *tag) {
-    snprintf(buf, cap, "/tmp/cddb_c17_%s_%ld", tag, (long)getpid());
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s", buf);
-    (void)system(cmd);
-}
-
 static void rm_tmp_dir(const char *dir) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
-    (void)system(cmd);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+static void make_tmp_dir(char *buf, size_t cap, const char *tag) {
+    snprintf(buf, cap, "/tmp/cddb_c17_%s_%ld", tag, (long)getpid());
+    rm_tmp_dir(buf);
 }
 
 static void std_embedded_db_wal_sync_reopen_and_compact(void) {
