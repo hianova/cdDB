@@ -898,7 +898,7 @@ static bool cow_u64_pop(cddb_cow_u64_t **vp, size_t *out) {
  * TableSnapshot & TableEngine
  * ========================================================================= */
 typedef struct {
-    atomic_uint_fast32_t refcnt;
+    _Atomic uint32_t refcnt;
     cddb_named_col_t nc;
 } named_col_rc_t;
 

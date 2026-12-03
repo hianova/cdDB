@@ -134,7 +134,7 @@ bool cddb_ttl_cache_next_deadline(cddb_ttl_cache_t *tc, uint64_t *out_tick) {
  * CompressedWarmStore (RCU + DualCache-FF BitPackedU64Page / LosslessF64)
  * ========================================================================= */
 typedef struct {
-    atomic_uint_fast32_t refcnt;
+    _Atomic uint32_t refcnt;
     dc_cold_page_t page;
 } warm_page_rc_t;
 
@@ -730,7 +730,7 @@ static void part_msg_drop(void *ptr) {
 }
 
 struct cddb_partition_rt {
-    atomic_uint_fast32_t refcnt;
+    _Atomic uint32_t refcnt;
     char *name;
     uint32_t partition_id;
     cddb_table_t table;

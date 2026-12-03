@@ -86,7 +86,7 @@ typedef struct {
     cddb_attr_map_t fam[3]; /* 0=str, 1=int, 2=blob */
 } cddb_entity_t;
 
-typedef struct { atomic_uint_fast32_t refcnt; cddb_entity_t entity; } cddb_entity_arc_t;
+typedef struct { _Atomic uint32_t refcnt; cddb_entity_t entity; } cddb_entity_arc_t;
 
 typedef enum { CDDB_CMD_INSERT = 0, CDDB_CMD_BATCH_INSERT = 1, CDDB_CMD_DELETE = 2 } cddb_cmd_kind_t;
 
@@ -122,7 +122,7 @@ bool cddb_write_cmd_encode(const cddb_write_cmd_t *cmd, cddb_buf_t *out);
 bool cddb_write_cmd_decode(const uint8_t *buf, size_t len, cddb_write_cmd_t *out);
 
 typedef struct {
-    atomic_uint_fast32_t refcnt;
+    _Atomic uint32_t refcnt;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool done, ok;
@@ -139,7 +139,7 @@ bool cddb_signal_wait(cddb_signal_t *s, size_t *out_val);
 
 /* DOD Paged Columns, StringDict & TableEngine */
 typedef struct {
-    atomic_uint_fast32_t refcnt;
+    _Atomic uint32_t refcnt;
     cddb_col_kind_t kind;
     size_t len, cap;
     uint64_t *valid;
@@ -205,7 +205,7 @@ bool cddb_dict_col_decode(const uint8_t *buf, size_t len, size_t *pos, cddb_dict
 
 typedef struct { uint64_t key, val_a, val_b; } cddb_idx_kv_t;
 typedef struct {
-    atomic_uint_fast32_t refcnt;
+    _Atomic uint32_t refcnt;
     cddb_idx_kv_t *entries;
     uint8_t *states;
     size_t cap, len, tombstones;
@@ -219,7 +219,7 @@ bool cddb_sharded_idx_get(const cddb_sharded_idx_t *idx, uint64_t key, uint64_t 
 bool cddb_sharded_idx_insert(cddb_sharded_idx_t *idx, uint64_t key, uint64_t a, uint64_t b, bool *ins_new);
 bool cddb_sharded_idx_remove(cddb_sharded_idx_t *idx, uint64_t key, uint64_t *old_a, uint64_t *old_b);
 
-typedef struct { atomic_uint_fast32_t refcnt; uint64_t *items; size_t len, cap; } cddb_cow_u64_t;
+typedef struct { _Atomic uint32_t refcnt; uint64_t *items; size_t len, cap; } cddb_cow_u64_t;
 typedef struct { char *name; dc_rcu_cell_t rcu; } cddb_named_col_t;
 
 typedef struct {
